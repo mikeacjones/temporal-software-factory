@@ -23,7 +23,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 use tokio::process::{Child, Command as TokioCommand};
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::task::JoinHandle;
-use tsf_policy::config::{AutonomyMode, RepoConfig};
+use tsf_policy::ci_workflow_policy::{is_workflow_path, validate_ci_workflow_policy_diff};
+use tsf_policy::config::{AutonomyMode, CiAutomationConfig, RepoConfig};
 use tsf_policy::contract::{
     VerificationContract, evaluate_base_anchored_repo_config, validate_code_change_against_contract,
 };
@@ -39,7 +40,8 @@ use tsf_policy::mcp::{
     RecordDiscoveryParams, RunProposal, StageArtifactParams, SubmitProposalParams,
     allowed_context_streams_for_role, can_call_tool, can_read_context_stream,
     detect_artifact_format, format_role_mcp_instructions, validate_changed_paths,
-    validate_proposal_must_touch_globs_against_immutable, validate_proposal_structure,
+    validate_changed_paths_with_ci_policy,
+    validate_proposal_must_touch_globs_against_immutable, validate_proposal_structure_with_ci_config,
     validate_required_screenshots, validate_tsf_toml_update,
 };
 
@@ -181,6 +183,9 @@ pub struct CompanionRepoBrokerPolicy {
     pub require_pr_screenshots_on_globs: Vec<String>,
 }
 
+/// Optional `(base_yaml, head_yaml)` pair returned by [`GuestProposalValidator::read_workflow_diff`].
+pub type WorkflowDiffBlobs = Option<(Option<String>, Option<String>)>;
+
 /// Pluggable live in-guest validator invoked synchronously by `submit_proposal`.
 pub trait GuestProposalValidator: Send + Sync {
     fn validate_git_state<'a>(
@@ -212,6 +217,16 @@ pub trait GuestProposalValidator: Send + Sync {
         &'a self,
     ) -> Pin<Box<dyn Future<Output = Result<SimplifyDiffStats, String>> + Send + 'a>> {
         Box::pin(async { Ok(SimplifyDiffStats::default()) })
+    }
+
+    /// Read `(base_yaml_opt, head_yaml_opt)` for a modified `.github/workflows/**` file inside the
+    /// Runner checkout for in-turn ADR-0023 CI workflow policy validation. Returns `Ok(None)` when
+    /// the validator is a mock/noop that does not inspect file blobs.
+    fn read_workflow_diff<'a>(
+        &'a self,
+        _path: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<WorkflowDiffBlobs, String>> + Send + 'a>> {
+        Box::pin(async { Ok(None) })
     }
 }
 
@@ -646,6 +661,61 @@ impl GuestProposalValidator for RunnerGuestProposalValidator {
                 additions,
                 deletions,
             })
+        })
+    }
+
+    fn read_workflow_diff<'a>(
+        &'a self,
+        path: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<WorkflowDiffBlobs, String>> + Send + 'a>> {
+        Box::pin(async move {
+            let eff_base_script = format!(
+                "eff_base={base}; \
+                 for r in $(git for-each-ref --format='%(refname)' refs/remotes/origin/ 2>/dev/null); do \
+                   mb=$(git merge-base \"$r\" HEAD 2>/dev/null) || continue; \
+                   if [ -n \"$mb\" ] && git merge-base --is-ancestor \"$eff_base\" \"$mb\" 2>/dev/null; then \
+                     eff_base=\"$mb\"; \
+                   fi; \
+                 done; \
+                 echo \"$eff_base\"",
+                base = shell_single_quote(&self.base_sha),
+            );
+            let eff_out = self
+                .runner
+                .exec_shell(&self.container_name, Some(&self.repo_workdir), &eff_base_script)
+                .await
+                .map_err(|e| format!("failed to resolve eff_base for workflow diff '{path}': {e}"))?;
+            let eff_base = if eff_out.exit_code == Some(0) && !eff_out.combined_output.trim().is_empty() {
+                eff_out.combined_output.trim().to_string()
+            } else {
+                self.base_sha.clone()
+            };
+
+            let base_spec = format!("{eff_base}:{path}");
+            let base_out = self
+                .runner
+                .exec_shell(
+                    &self.container_name,
+                    Some(&self.repo_workdir),
+                    &format!("git show {}", shell_single_quote(&base_spec)),
+                )
+                .await
+                .map_err(|e| format!("failed to read base workflow '{path}': {e}"))?;
+            let base_yaml = (base_out.exit_code == Some(0)).then_some(base_out.combined_output);
+
+            let head_spec = format!("HEAD:{path}");
+            let head_out = self
+                .runner
+                .exec_shell(
+                    &self.container_name,
+                    Some(&self.repo_workdir),
+                    &format!("git show {}", shell_single_quote(&head_spec)),
+                )
+                .await
+                .map_err(|e| format!("failed to read HEAD workflow '{path}': {e}"))?;
+            let head_yaml = (head_out.exit_code == Some(0)).then_some(head_out.combined_output);
+
+            Ok(Some((base_yaml, head_yaml)))
         })
     }
 }
@@ -1278,8 +1348,29 @@ impl HostMcpBroker {
             let st = self.inner.state.lock().expect("poisoned broker state");
             st.staged_artifacts.keys().cloned().collect()
         };
+        let ci_automation_cfg: Option<CiAutomationConfig> = self
+            .inner
+            .base_repo_policy
+            .lock()
+            .expect("poisoned base repo policy lock")
+            .0
+            .as_ref()
+            .map(|c| c.ci_automation.clone());
+        let contract_must_touch_globs: Vec<String> = self
+            .inner
+            .verification_contract
+            .lock()
+            .expect("poisoned verification contract lock")
+            .as_ref()
+            .map(|c| c.must_touch_globs.clone())
+            .unwrap_or_default();
 
-        if let Err(errs) = validate_proposal_structure(self.inner.role, &proposal, &staged_ids) {
+        if let Err(errs) = validate_proposal_structure_with_ci_config(
+            self.inner.role,
+            &proposal,
+            &staged_ids,
+            ci_automation_cfg.as_ref(),
+        ) {
             let joined = errs.join("; ");
             if joined.contains("PermissionDenied") {
                 return Err(McpError::invalid_params(joined, None));
@@ -1357,10 +1448,42 @@ impl HostMcpBroker {
             };
 
             if !git_state.changed_paths.is_empty() {
-                if let Err(path_errs) =
-                    validate_changed_paths(&git_state.changed_paths, &self.inner.immutable_globs)
-                {
+                if let Err(path_errs) = validate_changed_paths_with_ci_policy(
+                    &git_state.changed_paths,
+                    &self.inner.immutable_globs,
+                    ci_automation_cfg.as_ref(),
+                    &contract_must_touch_globs,
+                ) {
                     git_errors.extend(path_errs);
+                } else if let Some(ci_cfg) = ci_automation_cfg.as_ref().filter(|c| c.enabled) {
+                    for path in &git_state.changed_paths {
+                        if !is_workflow_path(path) {
+                            continue;
+                        }
+                        match self.inner.proposal_validator.read_workflow_diff(path).await {
+                            Ok(Some((base_yaml, Some(head_yaml)))) => {
+                                if let Err(wf_errs) = validate_ci_workflow_policy_diff(
+                                    path,
+                                    base_yaml.as_deref(),
+                                    &head_yaml,
+                                    ci_cfg,
+                                ) {
+                                    git_errors.extend(wf_errs);
+                                }
+                            }
+                            Ok(Some((_, None))) => {
+                                git_errors.push(format!(
+                                    "ForbiddenPath: deleting workflow file '{path}' is forbidden by [ci_automation] policy"
+                                ));
+                            }
+                            Ok(None) => {}
+                            Err(err) => {
+                                git_errors.push(format!(
+                                    "ForbiddenPath: failed to inspect workflow '{path}': {err}"
+                                ));
+                            }
+                        }
+                    }
                 }
                 let allowed_globs = self
                     .inner
@@ -1666,11 +1789,42 @@ impl HostMcpBroker {
                 }
 
                 if !git_state.changed_paths.is_empty() {
-                    if let Err(path_errs) = validate_changed_paths(
+                    if let Err(path_errs) = validate_changed_paths_with_ci_policy(
                         &git_state.changed_paths,
                         &self.inner.immutable_globs,
+                        ci_automation_cfg.as_ref(),
+                        &contract_must_touch_globs,
                     ) {
                         simplify_errors.extend(path_errs);
+                    } else if let Some(ci_cfg) = ci_automation_cfg.as_ref().filter(|c| c.enabled) {
+                        for path in &git_state.changed_paths {
+                            if !is_workflow_path(path) {
+                                continue;
+                            }
+                            match self.inner.proposal_validator.read_workflow_diff(path).await {
+                                Ok(Some((base_yaml, Some(head_yaml)))) => {
+                                    if let Err(wf_errs) = validate_ci_workflow_policy_diff(
+                                        path,
+                                        base_yaml.as_deref(),
+                                        &head_yaml,
+                                        ci_cfg,
+                                    ) {
+                                        simplify_errors.extend(wf_errs);
+                                    }
+                                }
+                                Ok(Some((_, None))) => {
+                                    simplify_errors.push(format!(
+                                        "ForbiddenPath: deleting workflow file '{path}' is forbidden by [ci_automation] policy"
+                                    ));
+                                }
+                                Ok(None) => {}
+                                Err(err) => {
+                                    simplify_errors.push(format!(
+                                        "ForbiddenPath: failed to inspect workflow '{path}': {err}"
+                                    ));
+                                }
+                            }
+                        }
                     }
                     if let Some(raw_toml) = &git_state.modified_tsf_toml {
                         if let Err(toml_err) = validate_tsf_toml_update(raw_toml) {
@@ -1752,11 +1906,44 @@ impl HostMcpBroker {
                         ));
                     }
                     if !git_state.changed_paths.is_empty() {
-                        if let Err(path_errs) = validate_changed_paths(
+                        if let Err(path_errs) = validate_changed_paths_with_ci_policy(
                             &git_state.changed_paths,
                             &self.inner.immutable_globs,
+                            ci_automation_cfg.as_ref(),
+                            &contract_must_touch_globs,
                         ) {
                             opt_errors.extend(path_errs);
+                        } else if let Some(ci_cfg) =
+                            ci_automation_cfg.as_ref().filter(|c| c.enabled)
+                        {
+                            for path in &git_state.changed_paths {
+                                if !is_workflow_path(path) {
+                                    continue;
+                                }
+                                match self.inner.proposal_validator.read_workflow_diff(path).await {
+                                    Ok(Some((base_yaml, Some(head_yaml)))) => {
+                                        if let Err(wf_errs) = validate_ci_workflow_policy_diff(
+                                            path,
+                                            base_yaml.as_deref(),
+                                            &head_yaml,
+                                            ci_cfg,
+                                        ) {
+                                            opt_errors.extend(wf_errs);
+                                        }
+                                    }
+                                    Ok(Some((_, None))) => {
+                                        opt_errors.push(format!(
+                                            "ForbiddenPath: deleting workflow file '{path}' is forbidden by [ci_automation] policy"
+                                        ));
+                                    }
+                                    Ok(None) => {}
+                                    Err(err) => {
+                                        opt_errors.push(format!(
+                                            "ForbiddenPath: failed to inspect workflow '{path}': {err}"
+                                        ));
+                                    }
+                                }
+                            }
                         }
                         if let Some(raw_toml) = &git_state.modified_tsf_toml {
                             if let Err(toml_err) = validate_tsf_toml_update(raw_toml) {

@@ -1141,6 +1141,18 @@ pub fn validate_proposal_structure(
     proposal: &RunProposal,
     staged_artifacts: &BTreeSet<String>,
 ) -> Result<(), Vec<String>> {
+    validate_proposal_structure_with_ci_config(role, proposal, staged_artifacts, None)
+}
+
+/// Validate a `submit_proposal` payload against structural & ForbiddenPath rules, optionally
+/// permitting allowed CI workflow paths in `VerificationContract.must_touch_globs` when
+/// `ci_automation` has `enabled = true` (ADR-0023, Fix #64).
+pub fn validate_proposal_structure_with_ci_config(
+    role: AgentTaskRole,
+    proposal: &RunProposal,
+    staged_artifacts: &BTreeSet<String>,
+    ci_automation: Option<&crate::config::CiAutomationConfig>,
+) -> Result<(), Vec<String>> {
     if !is_proposal_allowed_for_role(role, proposal) {
         return Err(vec![format!(
             "PermissionDenied: proposal variant '{}' is not allowed for role '{}'",
@@ -1227,9 +1239,10 @@ pub fn validate_proposal_structure(
                         if let Err(c_errs) = contract.validate() {
                             errors.extend(c_errs);
                         }
-                        if let Err(fp_errs) =
-                            validate_must_touch_globs_not_forbidden(&contract.must_touch_globs)
-                        {
+                        if let Err(fp_errs) = validate_must_touch_globs_for_ci_config(
+                            &contract.must_touch_globs,
+                            ci_automation,
+                        ) {
                             errors.extend(fp_errs);
                         }
                         if contract.verifications.is_empty() {
@@ -1256,9 +1269,10 @@ pub fn validate_proposal_structure(
                         if let Err(c_errs) = contract.validate() {
                             errors.extend(c_errs);
                         }
-                        if let Err(fp_errs) =
-                            validate_must_touch_globs_not_forbidden(&contract.must_touch_globs)
-                        {
+                        if let Err(fp_errs) = validate_must_touch_globs_for_ci_config(
+                            &contract.must_touch_globs,
+                            ci_automation,
+                        ) {
                             errors.extend(fp_errs);
                         }
                     }
@@ -1274,9 +1288,10 @@ pub fn validate_proposal_structure(
                         if let Err(c_errs) = contract.validate() {
                             errors.extend(c_errs);
                         }
-                        if let Err(fp_errs) =
-                            validate_must_touch_globs_not_forbidden(&contract.must_touch_globs)
-                        {
+                        if let Err(fp_errs) = validate_must_touch_globs_for_ci_config(
+                            &contract.must_touch_globs,
+                            ci_automation,
+                        ) {
                             errors.extend(fp_errs);
                         }
                     }
@@ -1284,7 +1299,9 @@ pub fn validate_proposal_structure(
             }
         }
         RunProposal::DecomposePlan(plan) => {
-            if let Err(dag_errs) = validate_decompose_dag(plan) {
+            if let Err(dag_errs) =
+                crate::decompose::topological_order_children_with_ci_config(plan, ci_automation)
+            {
                 errors.extend(dag_errs);
             }
         }
@@ -1353,9 +1370,10 @@ pub fn validate_proposal_structure(
                                 errors.push(format!("ScoutReport.tickets[{idx}].contract: {ce}"));
                             }
                         }
-                        if let Err(fp_errs) =
-                            validate_must_touch_globs_not_forbidden(&t.contract.must_touch_globs)
-                        {
+                        if let Err(fp_errs) = validate_must_touch_globs_for_ci_config(
+                            &t.contract.must_touch_globs,
+                            ci_automation,
+                        ) {
                             for fe in fp_errs {
                                 errors.push(format!("ScoutReport.tickets[{idx}].contract: {fe}"));
                             }
@@ -1704,6 +1722,19 @@ pub fn validate_changed_paths(
     changed_paths: &[String],
     immutable_globs: &[String],
 ) -> Result<(), Vec<String>> {
+    validate_changed_paths_with_ci_policy(changed_paths, immutable_globs, None, &[])
+}
+
+/// Validate repository paths modified by an agent commit against ForbiddenPath rules,
+/// optionally authorizing specific `.github/workflows/*.yml` files when BOTH
+/// `[ci_automation].enabled = true` AND the workitem's locked `VerificationContract.must_touch_globs`
+/// explicitly includes the workflow path (ADR-0023, Fix #64).
+pub fn validate_changed_paths_with_ci_policy(
+    changed_paths: &[String],
+    immutable_globs: &[String],
+    ci_automation: Option<&crate::config::CiAutomationConfig>,
+    contract_must_touch_globs: &[String],
+) -> Result<(), Vec<String>> {
     let mut errors = Vec::new();
 
     for raw_path in changed_paths {
@@ -1711,10 +1742,19 @@ pub fn validate_changed_paths(
         if path.is_empty() {
             continue;
         }
-        if path == ".github/workflows" || path.starts_with(".github/workflows/") {
-            errors.push(format!(
-                "ForbiddenPath: agent runs may not modify GitHub Actions workflow '{path}'"
-            ));
+        if crate::ci_workflow_policy::is_workflow_path(path) {
+            let authorized = ci_automation.is_some_and(|cfg| {
+                crate::ci_workflow_policy::is_workflow_path_authorized(
+                    path,
+                    cfg,
+                    contract_must_touch_globs,
+                )
+            });
+            if !authorized {
+                errors.push(format!(
+                    "ForbiddenPath: agent runs may not modify GitHub Actions workflow '{path}'"
+                ));
+            }
         }
         if path == ".agents" || path.starts_with(".agents/") {
             errors.push(format!(
@@ -1738,9 +1778,18 @@ pub fn validate_changed_paths(
 }
 
 /// Validate that a `VerificationContract.must_touch_globs` list authored by `Explore`, `Decompose`,
-/// or `Scout` never mandates touching an agent-forbidden path (`.github/workflows/**` or
-/// `.agents/**`) that `validate_changed_paths` unconditionally rejects with `ForbiddenPath` (Fix #56).
+/// or `Scout` never mandates touching an agent-forbidden path (`.github/workflows/**` unless
+/// permitted by `[ci_automation]`, or `.agents/**`) (Fix #56, ADR-0023 / Fix #64).
 pub fn validate_must_touch_globs_not_forbidden(globs: &[String]) -> Result<(), Vec<String>> {
+    validate_must_touch_globs_for_ci_config(globs, None)
+}
+
+/// Validate `VerificationContract.must_touch_globs` against ForbiddenPath rules, permitting
+/// allowed CI workflow files when `ci_automation` has `enabled = true` (ADR-0023, Fix #64).
+pub fn validate_must_touch_globs_for_ci_config(
+    globs: &[String],
+    ci_automation: Option<&crate::config::CiAutomationConfig>,
+) -> Result<(), Vec<String>> {
     let mut errors = Vec::new();
     for (idx, raw_glob) in globs.iter().enumerate() {
         let trimmed = raw_glob.trim();
@@ -1753,12 +1802,20 @@ pub fn validate_must_touch_globs_not_forbidden(globs: &[String]) -> Result<(), V
         }
         let all_workflows = branches.iter().all(|b| {
             let norm = b.trim().trim_start_matches("./");
-            norm == ".github/workflows" || norm.starts_with(".github/workflows/")
+            crate::ci_workflow_policy::is_workflow_path(norm)
         });
         if all_workflows {
-            errors.push(format!(
-                "VerificationContract.must_touch_globs[{idx}] ('{raw_glob}') targets ForbiddenPath '.github/workflows/**': agent runs may not modify GitHub Actions workflow files. Remove workflow files from must_touch_globs (wire verification via repo scripts or additive .tsf.toml [[checks]], and note any manual CI workflow update for human maintainers in the ticket body)."
-            ));
+            let allowed_by_ci_cfg = ci_automation.is_some_and(|cfg| {
+                cfg.enabled
+                    && branches.iter().all(|b| {
+                        crate::ci_workflow_policy::is_workflow_path_allowed_by_config(b, cfg)
+                    })
+            });
+            if !allowed_by_ci_cfg {
+                errors.push(format!(
+                    "VerificationContract.must_touch_globs[{idx}] ('{raw_glob}') targets ForbiddenPath '.github/workflows/**': agent runs may not modify GitHub Actions workflow files (unless explicitly enabled via [ci_automation] for non-release CI workflows). Remove workflow files from must_touch_globs (wire verification via repo scripts or additive .tsf.toml [[checks]], and note any manual CI workflow update for human maintainers in the ticket body)."
+                ));
+            }
             continue;
         }
         let all_agents = branches.iter().all(|b| {

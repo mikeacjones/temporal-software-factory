@@ -739,6 +739,7 @@ exit 1
             commit_title: Some("feat: ship".into()),
             commit_message: None,
             authority: AuthorityContext::Factory,
+            include_workflows_write: false,
         })
         .await
         .expect("factory merge");
@@ -754,6 +755,7 @@ exit 1
             commit_title: None,
             commit_message: None,
             authority: AuthorityContext::Factory,
+            include_workflows_write: false,
         })
         .await
         .expect("sha mismatch classified");
@@ -768,6 +770,7 @@ exit 1
             commit_title: None,
             commit_message: None,
             authority: AuthorityContext::Operator,
+            include_workflows_write: false,
         })
         .await
         .expect("operator merge");
@@ -857,6 +860,7 @@ async fn github_ticket_tracker_reads_reconciles_plan_dependencies_and_updates() 
                 body: "Status: green".into(),
             },
             authority: AuthorityContext::Factory,
+            include_workflows_write: false,
         })
         .await
         .expect("factory pinned comment");
@@ -871,6 +875,7 @@ async fn github_ticket_tracker_reads_reconciles_plan_dependencies_and_updates() 
                 body: "Nope".into(),
             },
             authority: AuthorityContext::Operator,
+            include_workflows_write: false,
         })
         .await
         .unwrap_err();
@@ -892,6 +897,7 @@ async fn github_ticket_tracker_reads_reconciles_plan_dependencies_and_updates() 
                 labels: vec!["tsf:in-progress".into()],
             },
             authority: AuthorityContext::Factory,
+            include_workflows_write: false,
         })
         .await
         .unwrap();
@@ -903,6 +909,7 @@ async fn github_ticket_tracker_reads_reconciles_plan_dependencies_and_updates() 
                 label: "tsf:in-progress".into(),
             },
             authority: AuthorityContext::Factory,
+            include_workflows_write: false,
         })
         .await
         .unwrap();
@@ -912,6 +919,7 @@ async fn github_ticket_tracker_reads_reconciles_plan_dependencies_and_updates() 
             ticket: parent_ref,
             kind: TicketUpdateKind::Close { reason: None },
             authority: AuthorityContext::Factory,
+            include_workflows_write: false,
         })
         .await
         .unwrap();

@@ -133,6 +133,7 @@ async fn github_automerge_client_executes_squash_merge_with_sha_guard_and_maps_c
                 commit_title: Some("feat: add timer (#52)".to_string()),
                 commit_message: None,
                 merge_method: None,
+                include_workflows_write: false,
             },
         )
         .await
@@ -168,6 +169,7 @@ async fn github_automerge_client_executes_squash_merge_with_sha_guard_and_maps_c
                 commit_title: None,
                 commit_message: None,
                 merge_method: None,
+                include_workflows_write: false,
             },
         )
         .await
@@ -195,6 +197,7 @@ async fn github_automerge_client_executes_squash_merge_with_sha_guard_and_maps_c
                 commit_title: None,
                 commit_message: None,
                 merge_method: None,
+                include_workflows_write: false,
             },
         )
         .await
@@ -220,6 +223,7 @@ async fn github_automerge_client_executes_squash_merge_with_sha_guard_and_maps_c
                 commit_title: Some("should be omitted for rebase".to_string()),
                 commit_message: Some("body omitted".to_string()),
                 merge_method: Some(tsf_policy::config::MergeMethod::Rebase),
+                include_workflows_write: false,
             },
         )
         .await
@@ -245,6 +249,7 @@ async fn github_automerge_client_executes_squash_merge_with_sha_guard_and_maps_c
                 commit_title: Some("Merge PR #52".to_string()),
                 commit_message: None,
                 merge_method: Some(tsf_policy::config::MergeMethod::Merge),
+                include_workflows_write: false,
             },
         )
         .await
@@ -270,6 +275,7 @@ async fn github_automerge_client_executes_squash_merge_with_sha_guard_and_maps_c
                 commit_title: Some("feat: opt-in squash".to_string()),
                 commit_message: None,
                 merge_method: Some(tsf_policy::config::MergeMethod::Squash),
+                include_workflows_write: false,
             },
         )
         .await
@@ -414,6 +420,7 @@ async fn github_automerge_rebase_falls_back_to_strict_fast_forward_on_signed_com
                 commit_title: None,
                 commit_message: None,
                 merge_method: Some(tsf_policy::config::MergeMethod::Rebase),
+                include_workflows_write: false,
             },
         )
         .await
@@ -446,6 +453,7 @@ async fn github_automerge_rebase_falls_back_to_strict_fast_forward_on_signed_com
                 commit_title: None,
                 commit_message: None,
                 merge_method: Some(tsf_policy::config::MergeMethod::Rebase),
+                include_workflows_write: false,
             },
         )
         .await
@@ -473,6 +481,7 @@ async fn github_automerge_rebase_falls_back_to_strict_fast_forward_on_signed_com
                 commit_title: None,
                 commit_message: None,
                 merge_method: Some(tsf_policy::config::MergeMethod::Rebase),
+                include_workflows_write: false,
             },
         )
         .await

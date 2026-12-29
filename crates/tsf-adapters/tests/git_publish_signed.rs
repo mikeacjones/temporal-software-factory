@@ -1045,3 +1045,183 @@ fn fix63b_rework_merging_main_with_workflow_change_does_not_trigger_false_forbid
     .expect_err("genuine agent edit to .github/workflows/ci.yml must still fail closed");
     assert!(matches!(err, GitPublishError::ForbiddenPath(_)), "got {err:?}");
 }
+
+#[test]
+fn fix64_adr0023_policy_gated_ci_workflow_bundle_and_mirror_diff_validation() {
+    use tsf_adapters::git_publish::{
+        CiWorkflowPublishPolicy, inspect_bundle_changed_paths_with_ci_policy,
+        validate_mirror_workflow_diff,
+    };
+    use tsf_policy::config::CiAutomationConfig;
+
+    let tmp = TempDir::new().unwrap();
+    let remote_bare = tmp.path().join("remote.git");
+    let work = tmp.path().join("work");
+
+    run_git(
+        tmp.path(),
+        &["init", "--bare", "--initial-branch=main", remote_bare.to_str().unwrap()],
+    );
+    run_git(
+        tmp.path(),
+        &["clone", remote_bare.to_str().unwrap(), work.to_str().unwrap()],
+    );
+    run_git(&work, &["config", "user.name", "Michael Jones"]);
+    run_git(
+        &work,
+        &["config", "user.email", "25686778+mikeacjones@users.noreply.github.com"],
+    );
+    let base_ci = r#"name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  unit-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+      - run: blood test
+"#;
+    fs::create_dir_all(work.join(".github/workflows")).unwrap();
+    fs::write(work.join(".github/workflows/ci.yml"), base_ci).unwrap();
+    run_git(&work, &["add", "."]);
+    run_git(&work, &["commit", "-m", "chore: init ci"]);
+    let base_sha = run_git(&work, &["rev-parse", "HEAD"]);
+    run_git(&work, &["push", "-u", "origin", "main"]);
+
+    let mirror_path = tmp.path().join("mirror.git");
+    run_git(
+        tmp.path(),
+        &[
+            "clone",
+            "--bare",
+            remote_bare.to_str().unwrap(),
+            mirror_path.to_str().unwrap(),
+        ],
+    );
+
+    let ci_cfg = CiAutomationConfig {
+        enabled: true,
+        allowed_workflow_globs: Vec::new(),
+        forbidden_workflow_globs: Vec::new(),
+    };
+    let authorized_policy = CiWorkflowPublishPolicy {
+        config: ci_cfg.clone(),
+        authorized_globs: vec![".github/workflows/ci.yml".into()],
+    };
+    let feature_policy = CiWorkflowPublishPolicy {
+        config: ci_cfg.clone(),
+        authorized_globs: vec!["src/**".into()],
+    };
+
+    // 1. Safe additive SHA-pinned read-only edit to `.github/workflows/ci.yml`.
+    run_git(&work, &["checkout", "-b", "ci-samples-job"]);
+    let safe_ci = format!(
+        "{base_ci}  samples:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd\n      - run: ./samples/run_all.sh\n"
+    );
+    fs::write(work.join(".github/workflows/ci.yml"), &safe_ci).unwrap();
+    run_git(&work, &["add", ".github/workflows/ci.yml"]);
+    run_git(&work, &["commit", "-m", "ci: add samples job"]);
+    let safe_head = run_git(&work, &["rev-parse", "HEAD"]);
+    let safe_bundle = tmp.path().join("safe-ci.bundle");
+    run_git(
+        &work,
+        &[
+            "bundle",
+            "create",
+            safe_bundle.to_str().unwrap(),
+            &format!("{base_sha}..HEAD"),
+        ],
+    );
+
+    // Authorized CI ticket -> PASSES!
+    let paths = inspect_bundle_changed_paths_with_ci_policy(
+        &mirror_path,
+        &safe_bundle,
+        RunId::from_parts(1_765_700_000_010, 1),
+        &base_sha,
+        Some("main"),
+        None,
+        &[],
+        Some(&authorized_policy),
+    )
+    .expect("authorized safe CI workflow edit must pass host preflight");
+    assert_eq!(paths, vec![".github/workflows/ci.yml".to_string()]);
+
+    // Unauthorized feature ticket -> FAILS CLOSED even though YAML itself is safe!
+    let err = inspect_bundle_changed_paths_with_ci_policy(
+        &mirror_path,
+        &safe_bundle,
+        RunId::from_parts(1_765_700_000_011, 2),
+        &base_sha,
+        Some("main"),
+        None,
+        &[],
+        Some(&feature_policy),
+    )
+    .expect_err("feature PR without workflow contract authorization must fail closed");
+    assert!(matches!(err, GitPublishError::ForbiddenPath(_)), "got {err:?}");
+
+    // 2. Policy-violating edit (unpinned @v4 + contents: write) -> FAILS CLOSED even when authorized!
+    let evil_ci = base_ci
+        .replace("contents: read", "contents: write")
+        .replace(
+            "actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd",
+            "actions/checkout@v4",
+        );
+    fs::write(work.join(".github/workflows/ci.yml"), &evil_ci).unwrap();
+    run_git(&work, &["add", ".github/workflows/ci.yml"]);
+    run_git(&work, &["commit", "-m", "ci: bad permissions and unpinned"]);
+    let evil_head = run_git(&work, &["rev-parse", "HEAD"]);
+    let evil_bundle = tmp.path().join("evil-ci.bundle");
+    run_git(
+        &work,
+        &[
+            "bundle",
+            "create",
+            evil_bundle.to_str().unwrap(),
+            &format!("{base_sha}..HEAD"),
+        ],
+    );
+    let err = inspect_bundle_changed_paths_with_ci_policy(
+        &mirror_path,
+        &evil_bundle,
+        RunId::from_parts(1_765_700_000_012, 3),
+        &base_sha,
+        Some("main"),
+        None,
+        &[],
+        Some(&authorized_policy),
+    )
+    .expect_err("policy-violating CI workflow edit must fail closed");
+    assert!(matches!(err, GitPublishError::ForbiddenPath(_)), "got {err:?}");
+
+    // 3. Mirror-side automerge pre-check (`validate_mirror_workflow_diff`).
+    run_git(&work, &["push", "origin", "ci-samples-job"]);
+    run_git(
+        &mirror_path,
+        &["fetch", "origin", "refs/heads/ci-samples-job:refs/heads/ci-samples-job"],
+    );
+    let wf_paths = validate_mirror_workflow_diff(&mirror_path, &base_sha, &safe_head, &ci_cfg)
+        .expect("safe workflow diff in mirror must validate cleanly");
+    assert_eq!(wf_paths, vec![".github/workflows/ci.yml".to_string()]);
+
+    let disabled_err = validate_mirror_workflow_diff(
+        &mirror_path,
+        &base_sha,
+        &safe_head,
+        &CiAutomationConfig::default(),
+    )
+    .expect_err("disabled [ci_automation] must fail closed at merge time");
+    assert!(matches!(disabled_err, GitPublishError::ForbiddenPath(_)));
+
+    let evil_mirror_err =
+        validate_mirror_workflow_diff(&mirror_path, &base_sha, &evil_head, &ci_cfg)
+            .expect_err("evil workflow diff in mirror must fail closed at merge time");
+    assert!(matches!(evil_mirror_err, GitPublishError::ForbiddenPath(_)));
+}

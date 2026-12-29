@@ -13,9 +13,9 @@ use temporalio_sdk::error::ApplicationFailure;
 use tsf_adapters::git_host::{GitHost, GitHostError, PullRequestMutation};
 use tsf_adapters::git_mirror::{BareMirrorStore, GitAuth};
 use tsf_adapters::git_publish::{
-    ArtifactBranchPublishRequest, BundlePublishRequest, GitPublishError,
-    inspect_bundle_against_base, inspect_bundle_changed_paths, ls_remote_branch_sha,
-    publish_bundle_signed_and_guarded, publish_staged_artifacts_branch,
+    ArtifactBranchPublishRequest, BundlePublishRequest, CiWorkflowPublishPolicy, GitPublishError,
+    inspect_bundle_against_base, inspect_bundle_changed_paths_with_ci_policy, ls_remote_branch_sha,
+    publish_bundle_signed_and_guarded_with_ci_policy, publish_staged_artifacts_branch,
     resolve_effective_base_in_git_dir,
 };
 use tsf_adapters::github::{
@@ -29,6 +29,7 @@ use tsf_adapters::ticket_tracker::{
     TicketTracker, TicketTrackerError, TicketUpdate, TicketUpdateKind,
 };
 use tsf_adapters::time::{current_unix_ms, current_utc_rfc3339};
+use tsf_policy::ci_workflow_policy::is_workflow_path;
 use tsf_policy::config::{AutonomyMode, ProjectsConfig, RepoConfig};
 use tsf_policy::identity::{
     GitHostId, PullRequestRef, RepositoryRef, TicketRef, TicketTrackerId,
@@ -1126,6 +1127,7 @@ impl LiveImplementEffectsPublisher {
         owner: &str,
         repo: &str,
         target_git_host: &GitHostId,
+        include_workflows_write: bool,
     ) -> Result<(String, GitAuth), ActivityError> {
         if let Some(base) = &self.git_remote_base_url {
             let url = format!("{}/{owner}/{repo}.git", base.trim_end_matches('/'));
@@ -1157,10 +1159,22 @@ impl LiveImplementEffectsPublisher {
                     "GitHub client not configured for mint_contents_write_token",
                 )))
             })?;
-            let tok = gh
-                .mint_contents_write_token(owner, repo)
-                .await
-                .map_err(|err| github_error_to_activity_error("mint_contents_write_token", err))?;
+            let tok = if include_workflows_write {
+                gh.mint_contents_and_workflows_write_token(owner, repo)
+                    .await
+                    .map_err(|err| {
+                        github_error_to_activity_error(
+                            "mint_contents_and_workflows_write_token",
+                            err,
+                        )
+                    })?
+            } else {
+                gh.mint_contents_write_token(owner, repo)
+                    .await
+                    .map_err(|err| {
+                        github_error_to_activity_error("mint_contents_write_token", err)
+                    })?
+            };
             return Ok((url, GitAuth::HttpsBearerToken(tok)));
         }
 
@@ -1198,10 +1212,17 @@ impl LiveImplementEffectsPublisher {
                 "GitHub client not configured for mint_contents_write_token",
             )))
         })?;
-        let tok = gh
-            .mint_contents_write_token(owner, repo)
-            .await
-            .map_err(|err| github_error_to_activity_error("mint_contents_write_token", err))?;
+        let tok = if include_workflows_write {
+            gh.mint_contents_and_workflows_write_token(owner, repo)
+                .await
+                .map_err(|err| {
+                    github_error_to_activity_error("mint_contents_and_workflows_write_token", err)
+                })?
+        } else {
+            gh.mint_contents_write_token(owner, repo)
+                .await
+                .map_err(|err| github_error_to_activity_error("mint_contents_write_token", err))?
+        };
         Ok((
             format!("https://github.com/{owner}/{repo}.git"),
             GitAuth::HttpsBearerToken(tok),
@@ -1579,6 +1600,8 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                         bundle_path: PathBuf,
                         immutable_globs: Vec<String>,
                         require_pr_screenshots_on_globs: Vec<String>,
+                        ci_workflow_policy: Option<CiWorkflowPublishPolicy>,
+                        touches_workflows: bool,
                     }
 
                     let mut targets = Vec::new();
@@ -1591,7 +1614,7 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                         )));
                     }
                     if resolved_bundle.exists() {
-                        let primary_screen_globs = mirrors
+                        let primary_repo_cfg = mirrors
                             .read_blob_for_host(
                                 &bindings.primary_git_host,
                                 &input.owner,
@@ -1602,10 +1625,22 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                             .ok()
                             .flatten()
                             .and_then(|b| String::from_utf8(b).ok())
-                            .and_then(|s| RepoConfig::from_toml_str(&s).ok())
-                            .and_then(|c| c.evidence)
-                            .map(|e| e.require_pr_screenshots_on_globs)
+                            .and_then(|s| RepoConfig::from_toml_str(&s).ok());
+                        let primary_screen_globs = primary_repo_cfg
+                            .as_ref()
+                            .and_then(|c| c.evidence.as_ref())
+                            .map(|e| e.require_pr_screenshots_on_globs.clone())
                             .unwrap_or_default();
+                        let primary_ci_policy = primary_repo_cfg
+                            .as_ref()
+                            .filter(|c| c.ci_automation.enabled)
+                            .map(|c| CiWorkflowPublishPolicy {
+                                config: c.ci_automation.clone(),
+                                authorized_globs: verification_contract
+                                    .as_ref()
+                                    .map(|vc| vc.must_touch_globs.clone())
+                                    .unwrap_or_default(),
+                            });
                         targets.push(WorkingPublishTarget {
                             is_primary: true,
                             git_host: bindings.primary_git_host.clone(),
@@ -1617,6 +1652,8 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                             bundle_path: resolved_bundle,
                             immutable_globs: immutable_globs.clone(),
                             require_pr_screenshots_on_globs: primary_screen_globs,
+                            ci_workflow_policy: primary_ci_policy,
+                            touches_workflows: false,
                         });
                     }
                     for (comp, comp_host) in active_companions {
@@ -1631,6 +1668,8 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                             bundle_path: run_dir.join(comp.bundle_filename),
                             immutable_globs: comp.immutable_globs,
                             require_pr_screenshots_on_globs: comp.require_pr_screenshots_on_globs,
+                            ci_workflow_policy: None,
+                            touches_workflows: false,
                         });
                     }
 
@@ -1703,7 +1742,7 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                     //     across ALL modified working repositories before pushing a single branch!
                     let mut force_human_merge = false;
                     let mut all_cumulative_paths: Vec<String> = Vec::new();
-                    for target in &targets {
+                    for target in &mut targets {
                         let target_git_host = &target.git_host;
                         let t_mirror_path = mirrors
                             .repo_mirror_path_for_host(target_git_host, &target.owner, &target.repo)
@@ -1712,7 +1751,7 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                                 format!("invalid repo mirror path: {e}"),
                             )))
                         })?;
-                        let preflight_paths = match inspect_bundle_changed_paths(
+                        let preflight_paths = match inspect_bundle_changed_paths_with_ci_policy(
                             &t_mirror_path,
                             &target.bundle_path,
                             input.run_id,
@@ -1720,6 +1759,7 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                             Some(target.base_branch.as_str()),
                             target.expected_remote_tip.as_deref(),
                             &target.immutable_globs,
+                            target.ci_workflow_policy.as_ref(),
                         ) {
                             Ok(paths) => paths,
                             Err(
@@ -1809,6 +1849,9 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                                 )));
                             }
                         };
+
+                        target.touches_workflows =
+                            preflight_paths.iter().any(|p| is_workflow_path(p));
 
                         if !is_simplify
                             && let Err(screen_errs) = validate_required_screenshots(
@@ -2197,6 +2240,7 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                                 &target.owner,
                                 &target.repo,
                                 &target_git_host,
+                                target.touches_workflows,
                             )
                             .await?;
                         let t_mirror_path = mirrors
@@ -2225,9 +2269,12 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                             immutable_globs: target.immutable_globs,
                         };
 
-                        let mut t_push_result = match publish_bundle_signed_and_guarded(
-                            &pub_req, &signer,
-                        ) {
+                        let mut t_push_result =
+                            match publish_bundle_signed_and_guarded_with_ci_policy(
+                                &pub_req,
+                                &signer,
+                                target.ci_workflow_policy.as_ref(),
+                            ) {
                             Ok(res) => res,
                             Err(
                                 err @ (GitPublishError::ForbiddenPath(_)

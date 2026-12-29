@@ -21,7 +21,8 @@ use tsf_adapters::git_host::{ConditionalMergeRequest, GitHost};
 use tsf_adapters::git_mirror::{BareMirrorStore, GitAuth};
 use tsf_adapters::git_publish::{
     CleanHostRebaseOutcome, CleanHostRebaseRequest, CleanHostSquashOutcome, CleanHostSquashRequest,
-    rebase_clean_signed_branch_in_mirror, squash_clean_signed_branch_in_mirror,
+    GitPublishError, rebase_clean_signed_branch_in_mirror, squash_clean_signed_branch_in_mirror,
+    validate_mirror_workflow_diff,
 };
 use tsf_adapters::github::{GitHubAppClient, HumanSurface, OpsFaultReport, TokenScope};
 use tsf_adapters::github_automerge::{
@@ -648,6 +649,7 @@ impl LiveAutonomousMergeExecutor {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn execute_conditional_merge(
         &self,
         owner: &str,
@@ -656,6 +658,7 @@ impl LiveAutonomousMergeExecutor {
         pr_number: u64,
         expected_head_sha: String,
         merge_method: MergeMethod,
+        include_workflows_write: bool,
     ) -> Result<SquashMergePullRequestOutcome, ActivityError> {
         if let Some(host) = &self.git_host {
             if host.host_id() != configured_host {
@@ -687,6 +690,7 @@ impl LiveAutonomousMergeExecutor {
                     commit_title: None,
                     commit_message: None,
                     authority: AuthorityContext::Factory,
+                    include_workflows_write,
                 })
                 .await
                 .map_err(|err| git_host_error_to_activity_error("merge_pr", err))?;
@@ -726,6 +730,7 @@ impl LiveAutonomousMergeExecutor {
                         commit_title: None,
                         commit_message: None,
                         merge_method: Some(merge_method),
+                        include_workflows_write,
                     },
                 )
                 .await
@@ -733,10 +738,8 @@ impl LiveAutonomousMergeExecutor {
         }
     }
 
-    /// Resolve `[git].merge_method` from the repository's base-anchored `.tsf.toml` in the host
-    /// bare mirror (defaulting to [`MergeMethod::Rebase`] when absent so App-opened PRs preserve
-    /// the SSH-signed human `Author`, `#76`).
-    fn resolve_repo_merge_method(&self, owner: &str, repo: &str, base_sha: &str) -> MergeMethod {
+    /// Resolve base-anchored `.tsf.toml` / host-owned `tsf.toml` from the host bare mirror.
+    fn resolve_repo_config(&self, owner: &str, repo: &str, base_sha: &str) -> Option<RepoConfig> {
         let mirrors = BareMirrorStore::in_state_dir(&self.cfg.state_dir);
         let blob = if !base_sha.trim().is_empty() {
             mirrors
@@ -749,8 +752,74 @@ impl LiveAutonomousMergeExecutor {
         .or_else(|| mirrors.read_blob(owner, repo, "HEAD", ".tsf.toml").ok().flatten());
         blob.and_then(|bytes| String::from_utf8(bytes).ok())
             .and_then(|raw| RepoConfig::from_toml_str(&raw).ok())
-            .map(|cfg| cfg.git.merge_method)
+    }
+
+    fn resolve_repo_merge_method(&self, owner: &str, repo: &str, base_sha: &str) -> MergeMethod {
+        self.resolve_repo_config(owner, repo, base_sha)
+            .map(|c| c.git.merge_method)
             .unwrap_or_default()
+    }
+
+    /// Re-verify any `.github/workflows/**` files modified by `head_sha` in the local bare mirror
+    /// against `ci_automation` policy BEFORE minting `workflows: write` or merging (ADR-0023).
+    /// Returns `Ok(true)` when policy-verified workflow changes are present, `Ok(false)` when no
+    /// workflow files are touched (or mirror has no local copy in unit tests), or `Err(reason)` to
+    /// fail closed into `ForceHumanMerge`.
+    #[allow(clippy::too_many_arguments)]
+    fn inspect_pr_workflow_policy_for_merge(
+        &self,
+        owner: &str,
+        repo: &str,
+        base_ref: &str,
+        pr_base_sha: &str,
+        fallback_base_sha: &str,
+        head_sha: &str,
+        ci_cfg: &tsf_policy::config::CiAutomationConfig,
+    ) -> Result<bool, String> {
+        let Ok(mirror_path) =
+            BareMirrorStore::in_state_dir(&self.cfg.state_dir).repo_mirror_path(owner, repo)
+        else {
+            return Ok(false);
+        };
+        if !mirror_path.exists() {
+            return Ok(false);
+        }
+        let has_commit = |rev: &str| -> bool {
+            !rev.trim().is_empty()
+                && std::process::Command::new("git")
+                    .arg("--git-dir")
+                    .arg(&mirror_path)
+                    .args(["rev-parse", "--verify", "--quiet", &format!("{rev}^{{commit}}")])
+                    .env("GIT_TERMINAL_PROMPT", "0")
+                    .output()
+                    .is_ok_and(|o| o.status.success())
+        };
+        if !has_commit(head_sha) {
+            return Ok(false);
+        }
+        let origin_ref = format!("refs/remotes/origin/{base_ref}");
+        let local_ref = format!("refs/heads/{base_ref}");
+        let base_rev = if has_commit(pr_base_sha) {
+            pr_base_sha.to_string()
+        } else if !base_ref.is_empty() && has_commit(&origin_ref) {
+            origin_ref
+        } else if !base_ref.is_empty() && has_commit(&local_ref) {
+            local_ref
+        } else if has_commit(fallback_base_sha) {
+            fallback_base_sha.to_string()
+        } else {
+            return Ok(false);
+        };
+        match validate_mirror_workflow_diff(&mirror_path, &base_rev, head_sha, ci_cfg) {
+            Ok(wf_paths) => Ok(!wf_paths.is_empty()),
+            Err(GitPublishError::ForbiddenPath(errs)) => Err(format!(
+                "CI workflow policy violation before autonomous merge: {}",
+                errs.join("; ")
+            )),
+            Err(err) => Err(format!(
+                "failed to verify CI workflow policy before autonomous merge: {err}"
+            )),
+        }
     }
 }
 
@@ -870,8 +939,34 @@ impl AutonomousMergeExecutor for LiveAutonomousMergeExecutor {
             // `tsf-factory[bot]` authorship, portable across git hosts), verify deterministically
             // with zero-token Stage-2 carry-forward, and fast-forward `base_branch` via
             // `MergeMethod::Rebase` (`PATCH /git/refs/heads/<base>`, `force: false`).
-            let merge_method =
-                self.resolve_repo_merge_method(&input.owner, &input.repo, &input.base_sha);
+            let repo_cfg =
+                self.resolve_repo_config(&input.owner, &input.repo, &input.base_sha);
+            let merge_method = repo_cfg
+                .as_ref()
+                .map(|c| c.git.merge_method)
+                .unwrap_or_default();
+            let ci_automation = repo_cfg
+                .as_ref()
+                .map(|c| c.ci_automation.clone())
+                .unwrap_or_default();
+            let touches_workflows = match self.inspect_pr_workflow_policy_for_merge(
+                &input.owner,
+                &input.repo,
+                &pr.base_ref,
+                &pr.base_sha,
+                &input.base_sha,
+                &input.head_sha,
+                &ci_automation,
+            ) {
+                Ok(v) => v,
+                Err(reason) => {
+                    return Ok(ExecuteAutonomousMergeOutput {
+                        run_id: input.run_id,
+                        disposition: AutonomousMergeDisposition::ForceHumanMerge { reason },
+                        pinned_comment_id: None,
+                    });
+                }
+            };
             let mut api_merge_method = merge_method;
             if merge_method == MergeMethod::Squash
                 && !pr.head_ref.is_empty()
@@ -881,7 +976,11 @@ impl AutonomousMergeExecutor for LiveAutonomousMergeExecutor {
                 let mirror_path_res = BareMirrorStore::in_state_dir(&self.cfg.state_dir)
                     .repo_mirror_path(&input.owner, &input.repo);
                 let now_secs = current_unix_secs();
-                let scope = TokenScope::for_repo(&input.repo).with_permission("contents", "write");
+                let mut scope =
+                    TokenScope::for_repo(&input.repo).with_permission("contents", "write");
+                if touches_workflows {
+                    scope = scope.with_permission("workflows", "write");
+                }
                 match (
                     mirror_path_res,
                     cr.secret_store.read_secret(&cr.signing_key_account),
@@ -1049,6 +1148,7 @@ impl AutonomousMergeExecutor for LiveAutonomousMergeExecutor {
                     input.pr_number,
                     input.head_sha.clone(),
                     api_merge_method,
+                    touches_workflows,
                 )
                 .await?;
 
@@ -1095,6 +1195,7 @@ impl AutonomousMergeExecutor for LiveAutonomousMergeExecutor {
                                             comp_pr.number,
                                             comp_pr.head_sha,
                                             comp_merge_method,
+                                            false,
                                         )
                                         .await
                                 {
@@ -1240,8 +1341,11 @@ impl AutonomousMergeExecutor for LiveAutonomousMergeExecutor {
                         let mirror_path_res = BareMirrorStore::in_state_dir(&self.cfg.state_dir)
                             .repo_mirror_path(&input.owner, &input.repo);
                         let now_secs = current_unix_secs();
-                        let scope = TokenScope::for_repo(&input.repo)
+                        let mut scope = TokenScope::for_repo(&input.repo)
                             .with_permission("contents", "write");
+                        if touches_workflows {
+                            scope = scope.with_permission("workflows", "write");
+                        }
                         match (
                             mirror_path_res,
                             cr.secret_store.read_secret(&cr.signing_key_account),

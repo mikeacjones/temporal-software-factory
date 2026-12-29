@@ -1495,6 +1495,16 @@ pub trait HumanSurface: Send + Sync {
         unimplemented_surface_future("mint_contents_write_token")
     }
 
+    /// Mint a downscoped repo token with both `contents: write` and `workflows: write`, used
+    /// strictly when a policy-verified commit diff touches `.github/workflows/**` (ADR-0023).
+    fn mint_contents_and_workflows_write_token<'a>(
+        &'a self,
+        owner: &'a str,
+        repo: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<Zeroizing<String>, GitHubError>> + Send + 'a>> {
+        self.mint_contents_write_token(owner, repo)
+    }
+
     fn mint_git_write_token<'a>(
         &'a self,
         owner: &'a str,
@@ -2337,6 +2347,20 @@ impl HumanSurface for GitHubAppClient {
         Box::pin(async move {
             let now_secs = current_unix_secs();
             let scope = TokenScope::for_repo(repo).with_permission("contents", "write");
+            self.installation_token(owner, &scope, now_secs).await
+        })
+    }
+
+    fn mint_contents_and_workflows_write_token<'a>(
+        &'a self,
+        owner: &'a str,
+        repo: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<Zeroizing<String>, GitHubError>> + Send + 'a>> {
+        Box::pin(async move {
+            let now_secs = current_unix_secs();
+            let scope = TokenScope::for_repo(repo)
+                .with_permission("contents", "write")
+                .with_permission("workflows", "write");
             self.installation_token(owner, &scope, now_secs).await
         })
     }

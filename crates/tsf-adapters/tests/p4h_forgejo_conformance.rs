@@ -1576,6 +1576,7 @@ async fn run_ticket_tracker_conformance(
                 body: "should fail".into(),
             },
             authority: AuthorityContext::Operator,
+            include_workflows_write: false,
         })
         .await
         .unwrap_err();
@@ -1597,6 +1598,7 @@ async fn run_ticket_tracker_conformance(
                 body: "Status: waiting on blocker".into(),
             },
             authority: AuthorityContext::Factory,
+            include_workflows_write: false,
         })
         .await
         .expect("create pinned comment");
@@ -1609,6 +1611,7 @@ async fn run_ticket_tracker_conformance(
                 body: "Status: blocker resolved!".into(),
             },
             authority: AuthorityContext::Factory,
+            include_workflows_write: false,
         })
         .await
         .expect("update pinned comment");
@@ -1626,6 +1629,7 @@ async fn run_ticket_tracker_conformance(
                 labels: vec!["tsf:ready".into()],
             },
             authority: AuthorityContext::Factory,
+            include_workflows_write: false,
         })
         .await
         .expect("add label");
@@ -1637,6 +1641,7 @@ async fn run_ticket_tracker_conformance(
                 label: "tsf:intake".into(),
             },
             authority: AuthorityContext::Factory,
+            include_workflows_write: false,
         })
         .await
         .expect("remove label");
@@ -1648,6 +1653,7 @@ async fn run_ticket_tracker_conformance(
                 reason: Some("completed".into()),
             },
             authority: AuthorityContext::Factory,
+            include_workflows_write: false,
         })
         .await
         .expect("close blocker");
@@ -1833,6 +1839,7 @@ role = "primary"
             commit_title: Some("Squash #42".into()),
             commit_message: None,
             authority: AuthorityContext::Factory,
+            include_workflows_write: false,
         })
         .await
         .expect("bad sha merge");
@@ -1846,6 +1853,7 @@ role = "primary"
             commit_title: Some("Squash #42".into()),
             commit_message: None,
             authority: AuthorityContext::Factory,
+            include_workflows_write: false,
         })
         .await
         .expect("ok sha merge");
@@ -2092,6 +2100,7 @@ async fn matrix_2_github_git_host_plus_live_forgejo_ticket_tracker_conformance()
                 blocked_by_keys: vec![],
             }],
             authority: AuthorityContext::Factory,
+            include_workflows_write: false,
         })
         .await
         .expect("reconcile second parent plan");
@@ -2700,6 +2709,7 @@ role = "primary"
                 body: "/tsf retry".into(),
             },
             authority: AuthorityContext::Operator,
+            include_workflows_write: false,
         })
         .await
         .expect("post operator /tsf retry comment on Step B");
@@ -3205,6 +3215,7 @@ role = "primary"
             commit_title: Some("Squash conformance PR".into()),
             commit_message: None,
             authority: AuthorityContext::Operator,
+            include_workflows_write: false,
         })
         .await
         .expect("merge blocked by missing required status");
@@ -3238,6 +3249,7 @@ role = "primary"
             commit_title: Some("Squash conformance PR".into()),
             commit_message: None,
             authority: AuthorityContext::Operator,
+            include_workflows_write: false,
         })
         .await
         .expect("wrong sha merge call");
@@ -3255,6 +3267,7 @@ role = "primary"
             commit_title: Some("Squash conformance PR".into()),
             commit_message: None,
             authority: AuthorityContext::Operator,
+            include_workflows_write: false,
         })
         .await
         .expect("right sha merge call");

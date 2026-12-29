@@ -26,9 +26,9 @@ pub use projects::{
 };
 pub use repo::{
     AdversarialConfig, AdversarialProbeMode, CheckGroupConfig, CheckStepConfig, CheckTier,
-    ClimbConfig, ClimbDirection, EvidenceConfig, GitConfig, MergeMethod, PerfDirection,
-    PerfGuardConfig, PerfGuardMode, PerfOptimizeConfig, PreflightConfig, RepoConfig, RunnerCache,
-    RunnerConfig, RunnerPool, ScheduleConfig, ScheduleTask, SimulatorConfig,
+    CiAutomationConfig, ClimbConfig, ClimbDirection, EvidenceConfig, GitConfig, MergeMethod,
+    PerfDirection, PerfGuardConfig, PerfGuardMode, PerfOptimizeConfig, PreflightConfig, RepoConfig,
+    RunnerCache, RunnerConfig, RunnerPool, ScheduleConfig, ScheduleTask, SimulatorConfig,
     SimulatorDeviceConfig, TriageConfig, UpstreamSourceConfig, UpstreamWatchConfig,
     UpstreamWatchSource, VersionBumpKind, WatchBootstrapMode, repo_config_json_schema,
 };

@@ -48,6 +48,42 @@ pub struct RepoConfig {
     /// default-branch `base_sha` and overridable per-project in `projects.toml`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub models: Option<crate::harness::StageModelsConfig>,
+    /// Opt-in policy governing autonomous `.github/workflows/**` edits (ADR-0023, Fix #64).
+    #[serde(default)]
+    pub ci_automation: CiAutomationConfig,
+}
+
+/// Opt-in policy for autonomous `.github/workflows/**` edits (ADR-0023, Fix #64).
+///
+/// Disabled by default (`enabled = false`): repositories preserve ADR-0004's blanket
+/// `ForbiddenPath` block on `.github/workflows/**` unless explicitly opted in.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CiAutomationConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    /// Allowlist of workflow file paths/globs permitted for autonomous edits.
+    /// Defaults to `[".github/workflows/ci.yml", ".github/workflows/ci.yaml"]` when empty.
+    #[serde(default)]
+    pub allowed_workflow_globs: Vec<String>,
+    /// Additional workflow globs permanently forbidden for autonomous edits (release/deploy
+    /// workflows are always forbidden regardless of this list).
+    #[serde(default)]
+    pub forbidden_workflow_globs: Vec<String>,
+}
+
+impl CiAutomationConfig {
+    /// Effective allowed workflow globs when `enabled == true`.
+    pub fn effective_allowed_globs(&self) -> Vec<String> {
+        if self.allowed_workflow_globs.is_empty() {
+            vec![
+                ".github/workflows/ci.yml".into(),
+                ".github/workflows/ci.yaml".into(),
+            ]
+        } else {
+            self.allowed_workflow_globs.clone()
+        }
+    }
 }
 
 /// Execution pool tier for a disposable Runner (ADR-0005).

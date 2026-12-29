@@ -114,6 +114,15 @@ pub fn parse_decompose_marker(raw_text: &str) -> Option<DecomposeMarker> {
 /// and return a deterministic topological ordering of child indices (`0..plan.children.len()`)
 /// so upstream dependencies are always created/reconciled before downstream dependents.
 pub fn topological_order_children(plan: &DecomposePlanProposal) -> Result<Vec<usize>, Vec<String>> {
+    topological_order_children_with_ci_config(plan, None)
+}
+
+/// Validate a [`DecomposePlanProposal`] DAG & contracts with optional `[ci_automation]` policy
+/// (ADR-0023, Fix #64), returning deterministic Kahn topological indices.
+pub fn topological_order_children_with_ci_config(
+    plan: &DecomposePlanProposal,
+    ci_automation: Option<&crate::config::CiAutomationConfig>,
+) -> Result<Vec<usize>, Vec<String>> {
     let mut errors = Vec::new();
     if plan.children.is_empty() || plan.children.len() > MAX_DECOMPOSE_CHILDREN {
         errors.push(format!(
@@ -171,9 +180,10 @@ pub fn topological_order_children(plan: &DecomposePlanProposal) -> Result<Vec<us
                         errors.push(format!("children[{idx}] ('{raw_id}'): {cerr}"));
                     }
                 }
-                if let Err(fp_errs) =
-                    crate::mcp::validate_must_touch_globs_not_forbidden(&contract.must_touch_globs)
-                {
+                if let Err(fp_errs) = crate::mcp::validate_must_touch_globs_for_ci_config(
+                    &contract.must_touch_globs,
+                    ci_automation,
+                ) {
                     for ferr in fp_errs {
                         errors.push(format!("children[{idx}] ('{raw_id}'): {ferr}"));
                     }

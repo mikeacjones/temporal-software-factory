@@ -155,6 +155,10 @@ pub struct ConditionalMergeRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commit_message: Option<String>,
     pub authority: AuthorityContext,
+    /// Request `workflows: write` on the merge token strictly when the policy-verified PR diff
+    /// modifies `.github/workflows/**` (ADR-0023).
+    #[serde(default)]
+    pub include_workflows_write: bool,
 }
 
 /// Receipt returned by [`GitHost::merge_pr`].

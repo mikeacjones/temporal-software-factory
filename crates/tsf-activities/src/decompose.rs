@@ -29,7 +29,7 @@ use tsf_adapters::tart_runner::DEFAULT_TART_BASE_IMAGE;
 use tsf_adapters::ticket_tracker::{AuthorizedTicketPlan, PlannedTicketItem, TicketTracker};
 use tsf_adapters::time::{current_unix_ms, current_utc_rfc3339};
 use tsf_policy::config::{
-    AutonomyMode, GitHostAdapterKind, HostConfig, ProjectsConfig, RunnerPool,
+    AutonomyMode, GitHostAdapterKind, HostConfig, ProjectsConfig, RepoConfig, RunnerPool,
     TicketTrackerAdapterKind,
 };
 use tsf_policy::console_contracts::{
@@ -45,7 +45,7 @@ use tsf_policy::decompose::{
     initial_decompose_child_label_with_plan_auth, parse_decompose_marker,
     plan_auth_promotes_immediately, plan_frontier_promotion_for_authorization,
     render_decompose_pinned_summary_with_plan_auth, render_decomposed_child_issue_body,
-    topological_order_children, verify_live_decompose_dag_integrity,
+    topological_order_children_with_ci_config, verify_live_decompose_dag_integrity,
 };
 use tsf_policy::fault::FaultCode;
 use tsf_policy::identity::{GitHostId, RepositoryRef, TicketRef, TicketTrackerId};
@@ -3117,7 +3117,16 @@ impl DecomposeExecutor for LiveDecomposeExecutor {
                     issue_body_sha256: _,
                     plan_authorization,
                 } => {
-                    let order = match topological_order_children(plan) {
+                    let repo_ci_cfg = BareMirrorStore::in_state_dir(&self.cfg.state_dir)
+                        .read_blob(&input.owner, &input.repo, "HEAD", ".tsf.toml")
+                        .ok()
+                        .flatten()
+                        .and_then(|b| String::from_utf8(b).ok())
+                        .and_then(|s| RepoConfig::from_toml_str(&s).ok())
+                        .map(|c| c.ci_automation);
+                    let order =
+                        match topological_order_children_with_ci_config(plan, repo_ci_cfg.as_ref())
+                        {
                         Ok(ord) => ord,
                         Err(errs) => {
                             ensure_github_surface_allowed("InvalidPlan")?;

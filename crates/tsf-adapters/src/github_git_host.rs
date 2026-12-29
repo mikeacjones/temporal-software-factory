@@ -664,6 +664,7 @@ impl GitHost for GitHubGitHost {
                         commit_title: req.commit_title.clone(),
                         commit_message: req.commit_message.clone(),
                         merge_method: Some(req.merge_method),
+                        include_workflows_write: req.include_workflows_write,
                     };
                     let outcome = self
                         .app_client

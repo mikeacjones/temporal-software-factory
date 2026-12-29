@@ -56,6 +56,7 @@ use tsf_adapters::stage_home::{
 use tsf_adapters::tart_runner::{provision_and_boot_simulators, verify_macos_zero_apple_certs};
 use tsf_adapters::time::{current_unix_ms, current_unix_secs};
 use tsf_policy::adversarial::Stage2UiRuntimeToolGrant;
+use tsf_policy::ci_workflow_policy::{is_workflow_path, validate_ci_workflow_policy_diff};
 use tsf_policy::config::{
     HostConfig, RepoConfig, RunnerAdapterKind, RunnerPool, SimulatorDeviceConfig,
 };
@@ -75,8 +76,9 @@ use tsf_policy::inception::InceptionOwner;
 use tsf_policy::macos::{SIMCTL_BOOTSTATUS_TIMEOUT_SECS, simulator_adhoc_signing_env};
 use tsf_policy::mcp::{
     AgentTaskRole, DEFAULT_MAX_SCREENSHOTS, RunProposal, SubmitProposalParams, WayfinderAction,
-    validate_changed_paths, validate_proposal_must_touch_globs_against_immutable,
-    validate_proposal_structure, validate_required_screenshots,
+    validate_changed_paths_with_ci_policy,
+    validate_proposal_must_touch_globs_against_immutable,
+    validate_proposal_structure_with_ci_config, validate_required_screenshots,
     validate_tsf_toml_update,
 };
 use tsf_policy::skills::{LspPluginsConfig, SkillResolutionProfile};
@@ -1930,6 +1932,25 @@ impl RunnerAgentRunExecutor {
                 input.repo
             ));
         }
+        if let Some(ci_cfg) = base_repo_cfg.map(|c| &c.ci_automation).filter(|c| c.enabled) {
+            let allowed_list = ci_cfg.effective_allowed_globs().join(", ");
+            effective_system_prompt.push_str(&format!(
+                "\n\n## Policy-Gated Autonomous CI Workflow Automation (ADR-0023)\n\
+                 `[ci_automation].enabled = true` is enabled for this repository (allowed globs: `{allowed_list}`).\n\
+                 - **Separation of duties**: Planning roles (`Decompose`, `Explore`, `Wayfinder`, `Scout`) may \
+                   authorize CI workflow edits ONLY for dedicated CI/infrastructure tickets by listing the \
+                   allowed workflow path(s) in `VerificationContract.must_touch_globs`. Coding roles \
+                   (`Implement`, `Rework`, `Simplify`) may touch `.github/workflows/**` ONLY when the ticket's \
+                   locked `VerificationContract.must_touch_globs` explicitly authorizes that workflow path.\n\
+                 - **Deterministic YAML policy floor** (enforced fail-closed before push and before automerge):\n\
+                   1. Never touch release, deploy, publish, tag, security, or codeql workflows.\n\
+                   2. Never use `pull_request_target` or `workflow_run` triggers.\n\
+                   3. Never grant any `write` or `write-all` permissions, and keep an explicit read-only top-level `permissions:` block.\n\
+                   4. Never introduce new `${{{{ secrets.* }}}}` references.\n\
+                   5. Pin every external `uses:` action to a full 40-character commit SHA (never `@v4`/`@main`).\n\
+                   6. Monotonic CI job floor: never delete existing jobs, set `if: false`, add `continue-on-error: true`, or append `|| true` to existing commands."
+            ));
+        }
 
         let mut staged_files: Vec<(&str, String, &str)> = vec![
             (
@@ -2600,18 +2621,29 @@ impl RunnerAgentRunExecutor {
         let mut fallback_error: Option<String> = None;
         let mut fallback_fault_code: Option<FaultCode> = None;
         if accepted_proposal.is_none() && harness_result.is_success() {
+            let ci_automation_cfg = base_repo_cfg.map(|c| &c.ci_automation);
+            let contract_must_touch_globs: Vec<String> = input
+                .verification_contract
+                .as_ref()
+                .map(|c| c.must_touch_globs.clone())
+                .unwrap_or_default();
             let parsed_fallback =
                 extract_fallback_proposal::<SubmitProposalParams>(&harness_result)
                     .map(|p| p.proposal)
                     .or_else(|_| extract_fallback_proposal::<RunProposal>(&harness_result));
             match parsed_fallback {
-                Ok(prop) => match validate_proposal_structure(input.role, &prop, &staged_ids_set)
-                    .and_then(|()| {
-                        validate_proposal_must_touch_globs_against_immutable(
-                            &prop,
-                            &effective_immutable_globs,
-                        )
-                    }) {
+                Ok(prop) => match validate_proposal_structure_with_ci_config(
+                    input.role,
+                    &prop,
+                    &staged_ids_set,
+                    ci_automation_cfg,
+                )
+                .and_then(|()| {
+                    validate_proposal_must_touch_globs_against_immutable(
+                        &prop,
+                        &effective_immutable_globs,
+                    )
+                }) {
                     Ok(()) => {
                         let mut collision_errs = Vec::new();
                         if let RunProposal::InceptionSlugs(ref slugs) = prop {
@@ -2672,6 +2704,59 @@ impl RunnerAgentRunExecutor {
                                 collision_errs.extend(errs);
                             }
                             if let Some(ref gs) = fallback_git_state {
+                                if !gs.changed_paths.is_empty() {
+                                    if let Err(errs) = validate_changed_paths_with_ci_policy(
+                                        &gs.changed_paths,
+                                        &effective_immutable_globs,
+                                        ci_automation_cfg,
+                                        &contract_must_touch_globs,
+                                    ) {
+                                        if errs.iter().any(|e| e.starts_with("ForbiddenPath")) {
+                                            fallback_fault_code = Some(FaultCode::ForbiddenPath);
+                                        }
+                                        collision_errs.extend(errs);
+                                    } else if let Some(ci_cfg) =
+                                        ci_automation_cfg.filter(|c| c.enabled)
+                                    {
+                                        for path in &gs.changed_paths {
+                                            if !is_workflow_path(path) {
+                                                continue;
+                                            }
+                                            match proposal_validator.read_workflow_diff(path).await
+                                            {
+                                                Ok(Some((base_yaml, Some(head_yaml)))) => {
+                                                    if let Err(wf_errs) =
+                                                        validate_ci_workflow_policy_diff(
+                                                            path,
+                                                            base_yaml.as_deref(),
+                                                            &head_yaml,
+                                                            ci_cfg,
+                                                        )
+                                                    {
+                                                        fallback_fault_code =
+                                                            Some(FaultCode::ForbiddenPath);
+                                                        collision_errs.extend(wf_errs);
+                                                    }
+                                                }
+                                                Ok(Some((_, None))) => {
+                                                    fallback_fault_code =
+                                                        Some(FaultCode::ForbiddenPath);
+                                                    collision_errs.push(format!(
+                                                        "ForbiddenPath: deleting workflow file '{path}' is forbidden by [ci_automation] policy"
+                                                    ));
+                                                }
+                                                Ok(None) => {}
+                                                Err(err) => {
+                                                    fallback_fault_code =
+                                                        Some(FaultCode::ForbiddenPath);
+                                                    collision_errs.push(format!(
+                                                        "ForbiddenPath: failed to inspect workflow '{path}': {err}"
+                                                    ));
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                                 if let Err(errs) = validate_required_screenshots(
                                     &gs.changed_paths,
                                     require_pr_screenshots_on_globs,
@@ -2777,9 +2862,11 @@ impl RunnerAgentRunExecutor {
                                     );
                                 }
                                 if simp.changed && !gs.changed_paths.is_empty() {
-                                    if let Err(errs) = validate_changed_paths(
+                                    if let Err(errs) = validate_changed_paths_with_ci_policy(
                                         &gs.changed_paths,
                                         &effective_immutable_globs,
+                                        ci_automation_cfg,
+                                        &contract_must_touch_globs,
                                     ) {
                                         if errs.iter().any(|e| e.starts_with("ForbiddenPath")) {
                                             fallback_fault_code = Some(FaultCode::ForbiddenPath);
@@ -2849,9 +2936,11 @@ impl RunnerAgentRunExecutor {
                                     );
                                 }
                                 if is_optimized && !gs.changed_paths.is_empty() {
-                                    if let Err(errs) = validate_changed_paths(
+                                    if let Err(errs) = validate_changed_paths_with_ci_policy(
                                         &gs.changed_paths,
                                         &effective_immutable_globs,
+                                        ci_automation_cfg,
+                                        &contract_must_touch_globs,
                                     ) {
                                         if errs.iter().any(|e| e.starts_with("ForbiddenPath")) {
                                             fallback_fault_code = Some(FaultCode::ForbiddenPath);

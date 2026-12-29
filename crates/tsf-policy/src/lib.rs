@@ -6,6 +6,7 @@
 pub mod adversarial;
 pub mod capacity;
 pub mod ci_migration;
+pub mod ci_workflow_policy;
 pub mod climb;
 pub mod config;
 pub mod console_contracts;

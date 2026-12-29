@@ -1179,6 +1179,7 @@ mod tests {
                     commit_title: None,
                     commit_message: None,
                     authority: AuthorityContext::Operator,
+                    include_workflows_write: false,
                 })
                 .await
                 .unwrap_err();

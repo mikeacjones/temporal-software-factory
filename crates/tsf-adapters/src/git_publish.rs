@@ -12,8 +12,12 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use thiserror::Error;
+use tsf_policy::ci_workflow_policy::{is_workflow_path, validate_ci_workflow_policy_diff};
+use tsf_policy::config::CiAutomationConfig;
 use tsf_policy::id::RunId;
-use tsf_policy::mcp::{validate_changed_paths, validate_tsf_toml_update};
+use tsf_policy::mcp::{
+    validate_changed_paths, validate_changed_paths_with_ci_policy, validate_tsf_toml_update,
+};
 
 use crate::git_mirror::{GitAuth, read_blob_from_git_dir};
 use crate::signing::{CommitMetadata, SigningError, SshCommitSigner};
@@ -57,6 +61,15 @@ pub enum GitPublishError {
 
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
+}
+
+/// Host-side policy parameters authorizing and constraining `.github/workflows/**` edits
+/// during bundle inspection and publication (ADR-0023).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CiWorkflowPublishPolicy {
+    pub config: CiAutomationConfig,
+    /// Locked `VerificationContract.must_touch_globs` from the ticket's planning contract.
+    pub authorized_globs: Vec<String>,
 }
 
 /// Request to validate, re-author & sign in memory, and push a Run's `workspace-<repo>.bundle`.
@@ -219,6 +232,7 @@ fn validate_staged_diff_and_tree(
     effective_base_sha: &str,
     staging_ref: &str,
     immutable_globs: &[String],
+    ci_policy: Option<&CiWorkflowPublishPolicy>,
 ) -> Result<Vec<String>, GitPublishError> {
     // Fix #63b: Also treat `staging_ref` as having merged/rebased onto a newer `effective_base_sha`
     // whenever `effective_base_sha` is NOT an ancestor of `commit_walk_base` (e.g. a maintainer
@@ -256,8 +270,79 @@ fn validate_staged_diff_and_tree(
         });
     }
 
-    validate_changed_paths(&changed_paths, immutable_globs)
+    let ci_cfg = ci_policy.map(|p| &p.config);
+    let auth_globs: &[String] = ci_policy
+        .map(|p| p.authorized_globs.as_slice())
+        .unwrap_or(&[]);
+    validate_changed_paths_with_ci_policy(&changed_paths, immutable_globs, ci_cfg, auth_globs)
         .map_err(GitPublishError::ForbiddenPath)?;
+
+    // ADR-0023: Enforce the deterministic YAML workflow policy floor on every changed
+    // `.github/workflows/**` file against its base-anchored blob before pushing.
+    let mut workflow_policy_errors = Vec::new();
+    for path in &changed_paths {
+        if !is_workflow_path(path) {
+            continue;
+        }
+        let Some(policy) = ci_policy.filter(|p| p.config.enabled) else {
+            workflow_policy_errors.push(format!(
+                "ForbiddenPath: '{path}' touches GitHub Actions workflow without active [ci_automation] policy"
+            ));
+            continue;
+        };
+        let base_yaml = match read_blob_from_git_dir(mirror_path, policy_diff_base, path) {
+            Ok(Some(bytes)) => match String::from_utf8(bytes) {
+                Ok(s) => Some(s),
+                Err(e) => {
+                    workflow_policy_errors.push(format!(
+                        "ForbiddenPath: base workflow '{path}' is not valid UTF-8: {e}"
+                    ));
+                    continue;
+                }
+            },
+            Ok(None) => None,
+            Err(e) => {
+                workflow_policy_errors.push(format!(
+                    "ForbiddenPath: failed to read base workflow '{path}': {e}"
+                ));
+                continue;
+            }
+        };
+        let head_yaml = match read_blob_from_git_dir(mirror_path, staging_ref, path) {
+            Ok(Some(bytes)) => match String::from_utf8(bytes) {
+                Ok(s) => s,
+                Err(e) => {
+                    workflow_policy_errors.push(format!(
+                        "ForbiddenPath: modified workflow '{path}' is not valid UTF-8: {e}"
+                    ));
+                    continue;
+                }
+            },
+            Ok(None) => {
+                workflow_policy_errors.push(format!(
+                    "ForbiddenPath: deleting workflow file '{path}' is forbidden by [ci_automation] policy"
+                ));
+                continue;
+            }
+            Err(e) => {
+                workflow_policy_errors.push(format!(
+                    "ForbiddenPath: failed to read modified workflow '{path}': {e}"
+                ));
+                continue;
+            }
+        };
+        if let Err(errs) = validate_ci_workflow_policy_diff(
+            path,
+            base_yaml.as_deref(),
+            &head_yaml,
+            &policy.config,
+        ) {
+            workflow_policy_errors.extend(errs);
+        }
+    }
+    if !workflow_policy_errors.is_empty() {
+        return Err(GitPublishError::ForbiddenPath(workflow_policy_errors));
+    }
 
     // Verify zero TSF-injected ephemeral `.agents/{mcp_config.json,hooks.json}` files exist anywhere
     // in the final commit tree, and reject any newly introduced `.agents/*` file that was not already
@@ -339,6 +424,31 @@ pub fn inspect_bundle_changed_paths(
     expected_remote_tip: Option<&str>,
     immutable_globs: &[String],
 ) -> Result<Vec<String>, GitPublishError> {
+    inspect_bundle_changed_paths_with_ci_policy(
+        mirror_path,
+        bundle_path,
+        run_id,
+        base_sha,
+        base_branch,
+        expected_remote_tip,
+        immutable_globs,
+        None,
+    )
+}
+
+/// Preflight-inspect a Run's `workspace-<repo>.bundle` inside the host bare mirror with optional
+/// ADR-0023 `[ci_automation]` workflow policy enforcement.
+#[allow(clippy::too_many_arguments)]
+pub fn inspect_bundle_changed_paths_with_ci_policy(
+    mirror_path: &Path,
+    bundle_path: &Path,
+    run_id: RunId,
+    base_sha: &str,
+    base_branch: Option<&str>,
+    expected_remote_tip: Option<&str>,
+    immutable_globs: &[String],
+    ci_policy: Option<&CiWorkflowPublishPolicy>,
+) -> Result<Vec<String>, GitPublishError> {
     if !mirror_path.exists() {
         return Err(GitPublishError::MirrorNotFound(mirror_path.to_path_buf()));
     }
@@ -382,7 +492,128 @@ pub fn inspect_bundle_changed_paths(
         &effective_base_sha,
         &staging_ref,
         immutable_globs,
+        ci_policy,
     )
+}
+
+/// Inspect and policy-validate all `.github/workflows/**` files changed between
+/// `merge-base(base_rev, head_rev)` and `head_rev` inside a host bare mirror (ADR-0023).
+///
+/// Used by `ExecuteAutonomousMerge` strictly before minting `workflows: write` tokens or
+/// fast-forwarding `main`. Returns the list of modified workflow paths when all policy checks
+/// pass (empty when no workflow files were touched).
+pub fn validate_mirror_workflow_diff(
+    mirror_path: &Path,
+    base_rev: &str,
+    head_rev: &str,
+    ci_config: &CiAutomationConfig,
+) -> Result<Vec<String>, GitPublishError> {
+    if !mirror_path.exists() {
+        return Err(GitPublishError::MirrorNotFound(mirror_path.to_path_buf()));
+    }
+    let merge_base = {
+        let mut cmd = git_cmd(&GitAuth::None, false);
+        cmd.arg("--git-dir")
+            .arg(mirror_path)
+            .args(["merge-base", base_rev, head_rev]);
+        match cmd.output() {
+            Ok(out) if out.status.success() => {
+                let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if s.is_empty() {
+                    base_rev.to_string()
+                } else {
+                    s
+                }
+            }
+            _ => base_rev.to_string(),
+        }
+    };
+
+    let diff_names_out = {
+        let mut cmd = git_cmd(&GitAuth::None, false);
+        cmd.arg("--git-dir").arg(mirror_path).args([
+            "diff",
+            "--name-only",
+            &format!("{merge_base}..{head_rev}"),
+        ]);
+        run_git_checked(cmd, "diff --name-only merge-base..head for workflow policy")?
+    };
+
+    let workflow_paths: Vec<String> = diff_names_out
+        .lines()
+        .map(str::trim)
+        .filter(|p| !p.is_empty() && is_workflow_path(p))
+        .map(str::to_string)
+        .collect();
+    if workflow_paths.is_empty() {
+        return Ok(Vec::new());
+    }
+    if !ci_config.enabled {
+        return Err(GitPublishError::ForbiddenPath(
+            workflow_paths
+                .into_iter()
+                .map(|p| {
+                    format!(
+                        "ForbiddenPath: PR modifies '{p}' while [ci_automation].enabled is false"
+                    )
+                })
+                .collect(),
+        ));
+    }
+
+    let mut errors = Vec::new();
+    for path in &workflow_paths {
+        let base_yaml = match read_blob_from_git_dir(mirror_path, &merge_base, path) {
+            Ok(Some(bytes)) => match String::from_utf8(bytes) {
+                Ok(s) => Some(s),
+                Err(e) => {
+                    errors.push(format!(
+                        "ForbiddenPath: base workflow '{path}' is not valid UTF-8: {e}"
+                    ));
+                    continue;
+                }
+            },
+            Ok(None) => None,
+            Err(e) => {
+                errors.push(format!(
+                    "ForbiddenPath: failed to read base workflow '{path}': {e}"
+                ));
+                continue;
+            }
+        };
+        let head_yaml = match read_blob_from_git_dir(mirror_path, head_rev, path) {
+            Ok(Some(bytes)) => match String::from_utf8(bytes) {
+                Ok(s) => s,
+                Err(e) => {
+                    errors.push(format!(
+                        "ForbiddenPath: PR workflow '{path}' is not valid UTF-8: {e}"
+                    ));
+                    continue;
+                }
+            },
+            Ok(None) => {
+                errors.push(format!(
+                    "ForbiddenPath: deleting workflow file '{path}' is forbidden by [ci_automation] policy"
+                ));
+                continue;
+            }
+            Err(e) => {
+                errors.push(format!(
+                    "ForbiddenPath: failed to read PR workflow '{path}': {e}"
+                ));
+                continue;
+            }
+        };
+        if let Err(errs) =
+            validate_ci_workflow_policy_diff(path, base_yaml.as_deref(), &head_yaml, ci_config)
+        {
+            errors.extend(errs);
+        }
+    }
+    if !errors.is_empty() {
+        return Err(GitPublishError::ForbiddenPath(errors));
+    }
+    Ok(workflow_paths)
 }
 
 /// Cumulative `effective_base_sha..HEAD` changed paths and `.tsf.toml` blob inspected from a Run
@@ -479,6 +710,16 @@ pub fn inspect_bundle_against_base(
 pub fn publish_bundle_signed_and_guarded(
     req: &BundlePublishRequest,
     signer: &SshCommitSigner,
+) -> Result<BundlePublishResult, GitPublishError> {
+    publish_bundle_signed_and_guarded_with_ci_policy(req, signer, None)
+}
+
+/// Unbundle, validate (including optional ADR-0023 CI workflow policy), re-author & Ed25519-sign,
+/// and push `refs/heads/<branch_name>` guarded by `--force-with-lease`.
+pub fn publish_bundle_signed_and_guarded_with_ci_policy(
+    req: &BundlePublishRequest,
+    signer: &SshCommitSigner,
+    ci_policy: Option<&CiWorkflowPublishPolicy>,
 ) -> Result<BundlePublishResult, GitPublishError> {
     if !req.mirror_path.exists() {
         return Err(GitPublishError::MirrorNotFound(req.mirror_path.clone()));
@@ -585,6 +826,7 @@ pub fn publish_bundle_signed_and_guarded(
         &effective_base_sha,
         &staging_ref,
         &req.immutable_globs,
+        ci_policy,
     )?;
 
     // 4. Re-author & Ed25519-sign every commit in memory via SshCommitSigner (zero disk keys!).

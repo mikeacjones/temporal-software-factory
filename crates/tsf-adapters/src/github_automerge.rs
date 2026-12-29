@@ -30,6 +30,10 @@ pub struct SquashMergePullRequestRequest {
     /// `"rebase"`) and passes `Some(...)` explicitly (`#76`).
     #[serde(default)]
     pub merge_method: Option<MergeMethod>,
+    /// Request `workflows: write` on the installation token strictly when merging a PR whose
+    /// policy-verified diff modifies `.github/workflows/**` (ADR-0023).
+    #[serde(default)]
+    pub include_workflows_write: bool,
 }
 
 /// Classified outcome of `PUT /repos/{owner}/{repo}/pulls/{pr_number}/merge` (`#52` AC 3).
@@ -221,9 +225,12 @@ impl GitHubAppClient {
         req: &SquashMergePullRequestRequest,
     ) -> Result<SquashMergePullRequestOutcome, GitHubError> {
         let now_secs = current_unix_secs();
-        let scope = TokenScope::for_repo(repo)
+        let mut scope = TokenScope::for_repo(repo)
             .with_permission("pull_requests", "write")
             .with_permission("contents", "write");
+        if req.include_workflows_write {
+            scope = scope.with_permission("workflows", "write");
+        }
         let token = self.installation_token(owner, &scope, now_secs).await?;
 
         let effective_method = req.merge_method.unwrap_or_default();
