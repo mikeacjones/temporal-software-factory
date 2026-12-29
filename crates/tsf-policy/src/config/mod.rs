@@ -29,7 +29,7 @@ pub use repo::{
     CiAutomationConfig, ClimbConfig, ClimbDirection, EvidenceConfig, GitConfig, GovernanceConfig,
     MergeMethod, PerfDirection, PerfGuardConfig, PerfGuardMode, PerfOptimizeConfig,
     PreflightConfig, RepoConfig, RunnerCache, RunnerConfig, RunnerPool, ScheduleConfig,
-    ScheduleTask, SimulatorConfig, SimulatorDeviceConfig, TriageConfig, UpstreamSourceConfig,
-    UpstreamWatchConfig, UpstreamWatchSource, VersionBumpKind, WatchBootstrapMode,
-    repo_config_json_schema,
+    ScheduleTask, SelfHealingConfig, SimulatorConfig, SimulatorDeviceConfig, TriageConfig,
+    UpstreamSourceConfig, UpstreamWatchConfig, UpstreamWatchSource, VersionBumpKind,
+    WatchBootstrapMode, repo_config_json_schema,
 };

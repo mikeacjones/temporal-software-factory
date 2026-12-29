@@ -1242,6 +1242,20 @@ impl AutonomousMergeExecutor for LiveAutonomousMergeExecutor {
                     let mut retro_watermark_dispatched = None;
                     {
                         let guard = self.cfg.ledger.lock().expect("poisoned RunsLedger mutex");
+                        // ADR-0025 (Fix #66): Resolve any active project quarantine tied to this
+                        // merged self-heal ticket immediately so parked feature work unblocks even
+                        // before GitHub delivers the `issues.closed` webhook.
+                        if let Some(issue_num) = input.issue_number {
+                            let _ = guard.resolve_project_quarantine_by_repair_issue(
+                                &input.project_id,
+                                issue_num,
+                                now_ms,
+                                &format!(
+                                    "self-heal PR #{} merged autonomously at {short_merge}",
+                                    input.pr_number
+                                ),
+                            );
+                        }
                         let clean_merge = !had_gh_changes_requested
                             && !guard
                                 .has_unclean_human_merge_signals(

@@ -55,6 +55,10 @@ pub struct RepoConfig {
     /// attribution notices, and CI-vs-`tsf.toml` parity (ADR-0024, Fix #65).
     #[serde(default)]
     pub governance: GovernanceConfig,
+    /// Opt-in cross-ticket failure-cluster quarantine and automatic CI/env self-healing
+    /// (ADR-0025, Fix #66).
+    #[serde(default)]
+    pub self_healing: SelfHealingConfig,
 }
 
 /// Opt-in policy for autonomous `.github/workflows/**` edits (ADR-0023, Fix #64).
@@ -188,6 +192,68 @@ impl GovernanceConfig {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or(".github/workflows/ci.yml")
+    }
+}
+
+fn default_cluster_threshold() -> u32 {
+    2
+}
+
+fn default_cluster_window_minutes() -> u32 {
+    30
+}
+
+fn default_quarantine_ttl_minutes() -> u32 {
+    120
+}
+
+/// Opt-in policy governing cross-ticket failure-cluster quarantine and automatic CI/env
+/// self-healing (ADR-0025, Fix #66).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SelfHealingConfig {
+    /// Enable cross-ticket failure-cluster quarantine and automatic self-healing (default `false`).
+    #[serde(default)]
+    pub enabled: bool,
+    /// Minimum number of distinct workitems hitting the same systemic failure cluster within
+    /// `window_minutes` before quarantining feature dispatch (default `2`, clamped >= `2`).
+    #[serde(default = "default_cluster_threshold")]
+    pub cluster_threshold: u32,
+    /// Sliding lookback window in minutes for cross-ticket failure clustering (default `30`).
+    #[serde(default = "default_cluster_window_minutes")]
+    pub window_minutes: u32,
+    /// Automatically open ONE deduplicated `tsf:self-heal` + `tsf:ready` repair issue when
+    /// `base_branch` breaks or a CI failure cluster trips (default `true`).
+    #[serde(default = "default_true")]
+    pub auto_open_repair_ticket: bool,
+    /// Maximum age in minutes before an unresolved quarantine auto-expires (default `120`).
+    #[serde(default = "default_quarantine_ttl_minutes")]
+    pub quarantine_ttl_minutes: u32,
+}
+
+impl Default for SelfHealingConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            cluster_threshold: default_cluster_threshold(),
+            window_minutes: default_cluster_window_minutes(),
+            auto_open_repair_ticket: true,
+            quarantine_ttl_minutes: default_quarantine_ttl_minutes(),
+        }
+    }
+}
+
+impl SelfHealingConfig {
+    pub fn effective_cluster_threshold(&self) -> usize {
+        (self.cluster_threshold as usize).max(2)
+    }
+
+    pub fn effective_window_ms(&self) -> i64 {
+        i64::from(self.window_minutes.max(1)) * 60_000
+    }
+
+    pub fn effective_quarantine_ttl_ms(&self) -> i64 {
+        i64::from(self.quarantine_ttl_minutes.max(5)) * 60_000
     }
 }
 

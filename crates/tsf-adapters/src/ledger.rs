@@ -610,6 +610,7 @@ impl RunsLedger {
         self.conn.execute_batch(SCHEMA_BRAKE_PUBLICATIONS_SQL)?;
         self.conn.execute_batch(SCHEMA_FORGEJO_ISSUE_LABELS_SQL)?;
         self.conn.execute_batch(SCHEMA_RUNNER_VM_OWNERSHIP_SQL)?;
+        self.conn.execute_batch(SCHEMA_PROJECT_QUARANTINES_SQL)?;
         migrate_brake_publications_status_constraint_if_needed(&self.conn)?;
         migrate_base_check_cache_table_if_needed(&self.conn)?;
         crate::ledger_sessions::migrate_checkpoint_and_blocker_schemas_if_present(&self.conn)?;
@@ -3093,6 +3094,364 @@ impl RunsLedger {
         )?;
         Ok(changed > 0)
     }
+
+    // --- ADR-0025 (Fix #66): Project failure-cluster quarantines & self-healing ---
+
+    /// Persist a new active project quarantine idempotently by `(project_id, cluster_key)`.
+    /// Returns `Ok(true)` if newly inserted, or `Ok(false)` if an active non-expired quarantine
+    /// for the same cluster already exists (in which case affected workitems are unioned).
+    pub fn upsert_active_project_quarantine(
+        &self,
+        row: &ProjectQuarantineRow,
+    ) -> Result<bool, LedgerError> {
+        let tx = ImmediateTx::begin(&self.conn)?;
+        let existing: Option<(String, String)> = self
+            .conn
+            .query_row(
+                "SELECT quarantine_id, affected_workitems_json
+                   FROM project_quarantines
+                  WHERE project_id = ?1
+                    AND cluster_key = ?2
+                    AND resolved_at_ms IS NULL
+                    AND expires_at_ms > ?3
+                  ORDER BY quarantined_at_ms DESC
+                  LIMIT 1",
+                params![row.project_id, row.cluster_key, row.quarantined_at_ms],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        if let Some((existing_id, existing_json)) = existing {
+            let mut merged: std::collections::BTreeSet<String> =
+                serde_json::from_str::<Vec<String>>(&existing_json)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .collect();
+            for wi in &row.affected_workitems {
+                merged.insert(wi.clone());
+            }
+            let merged_vec: Vec<String> = merged.into_iter().collect();
+            let merged_json = serde_json::to_string(&merged_vec).unwrap_or_else(|_| "[]".into());
+            self.conn.execute(
+                "UPDATE project_quarantines
+                    SET affected_workitems_json = ?2,
+                        repair_issue_number = COALESCE(repair_issue_number, ?3),
+                        expires_at_ms = MAX(expires_at_ms, ?4)
+                  WHERE quarantine_id = ?1",
+                params![
+                    existing_id,
+                    merged_json,
+                    row.repair_issue_number.map(|n| n as i64),
+                    row.expires_at_ms,
+                ],
+            )?;
+            tx.commit()?;
+            return Ok(false);
+        }
+
+        let affected_json =
+            serde_json::to_string(&row.affected_workitems).unwrap_or_else(|_| "[]".into());
+        self.conn.execute(
+            "INSERT INTO project_quarantines (
+                quarantine_id, project_id, cluster_key, fault_code, action_kind, summary,
+                repair_issue_number, affected_workitems_json,
+                quarantined_at_ms, expires_at_ms, resolved_at_ms, resolution_detail
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            params![
+                row.quarantine_id,
+                row.project_id,
+                row.cluster_key,
+                row.fault_code,
+                row.action_kind,
+                row.summary,
+                row.repair_issue_number.map(|n| n as i64),
+                affected_json,
+                row.quarantined_at_ms,
+                row.expires_at_ms,
+                row.resolved_at_ms,
+                row.resolution_detail,
+            ],
+        )?;
+        tx.commit()?;
+        self.bump_ui_change();
+        Ok(true)
+    }
+
+    /// Return the newest active (unresolved and non-expired) quarantine for `project_id`.
+    pub fn active_project_quarantine(
+        &self,
+        project_id: &str,
+        now_ms: i64,
+    ) -> Result<Option<ProjectQuarantineRow>, LedgerError> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT quarantine_id, project_id, cluster_key, fault_code, action_kind, summary,
+                        repair_issue_number, affected_workitems_json,
+                        quarantined_at_ms, expires_at_ms, resolved_at_ms, resolution_detail
+                   FROM project_quarantines
+                  WHERE project_id = ?1
+                    AND resolved_at_ms IS NULL
+                    AND expires_at_ms > ?2
+                  ORDER BY quarantined_at_ms DESC
+                  LIMIT 1",
+                params![project_id, now_ms],
+                row_to_project_quarantine,
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    /// Record a WorkItem ID that parked due to `quarantine_id` so resolving the quarantine wakes it.
+    pub fn record_quarantine_parked_workitem(
+        &self,
+        quarantine_id: &str,
+        workitem_id: &str,
+    ) -> Result<(), LedgerError> {
+        let tx = ImmediateTx::begin(&self.conn)?;
+        let existing_json: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT affected_workitems_json FROM project_quarantines WHERE quarantine_id = ?1",
+                params![quarantine_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(json) = existing_json {
+            let mut set: std::collections::BTreeSet<String> =
+                serde_json::from_str::<Vec<String>>(&json)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .collect();
+            if set.insert(workitem_id.to_string()) {
+                let updated: Vec<String> = set.into_iter().collect();
+                let updated_json = serde_json::to_string(&updated).unwrap_or_else(|_| "[]".into());
+                self.conn.execute(
+                    "UPDATE project_quarantines SET affected_workitems_json = ?2 WHERE quarantine_id = ?1",
+                    params![quarantine_id, updated_json],
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Resolve an active quarantine tied to `repair_issue_number` (when the self-heal PR merges or
+    /// its issue closes as completed) and return the resolved row (including parked workitems).
+    pub fn resolve_project_quarantine_by_repair_issue(
+        &self,
+        project_id: &str,
+        repair_issue_number: u64,
+        now_ms: i64,
+        detail: &str,
+    ) -> Result<Option<ProjectQuarantineRow>, LedgerError> {
+        let tx = ImmediateTx::begin(&self.conn)?;
+        let found = self
+            .conn
+            .query_row(
+                "SELECT quarantine_id, project_id, cluster_key, fault_code, action_kind, summary,
+                        repair_issue_number, affected_workitems_json,
+                        quarantined_at_ms, expires_at_ms, resolved_at_ms, resolution_detail
+                   FROM project_quarantines
+                  WHERE project_id = ?1
+                    AND repair_issue_number = ?2
+                    AND resolved_at_ms IS NULL
+                  ORDER BY quarantined_at_ms DESC
+                  LIMIT 1",
+                params![project_id, repair_issue_number as i64],
+                row_to_project_quarantine,
+            )
+            .optional()?;
+        let Some(mut row) = found else {
+            tx.commit()?;
+            return Ok(None);
+        };
+        self.conn.execute(
+            "UPDATE project_quarantines
+                SET resolved_at_ms = ?2, resolution_detail = ?3
+              WHERE quarantine_id = ?1",
+            params![row.quarantine_id, now_ms, detail],
+        )?;
+        row.resolved_at_ms = Some(now_ms);
+        row.resolution_detail = Some(detail.to_string());
+        tx.commit()?;
+        self.bump_ui_change();
+        Ok(Some(row))
+    }
+
+    /// Resolve (if still unresolved) a quarantine tied to `repair_issue_number` AND atomically
+    /// claim its parked `affected_workitems` list once (clearing `affected_workitems_json` to
+    /// `[]`) so both `ExecuteAutonomousMerge` (immediate unpark) and `issues.closed` (Temporal
+    /// wakeup) cooperate with zero race conditions and zero duplicate wakeups.
+    pub fn resolve_and_take_quarantine_wakeups_by_repair_issue(
+        &self,
+        project_id: &str,
+        repair_issue_number: u64,
+        now_ms: i64,
+        detail: &str,
+    ) -> Result<Option<ProjectQuarantineRow>, LedgerError> {
+        let tx = ImmediateTx::begin(&self.conn)?;
+        let found = self
+            .conn
+            .query_row(
+                "SELECT quarantine_id, project_id, cluster_key, fault_code, action_kind, summary,
+                        repair_issue_number, affected_workitems_json,
+                        quarantined_at_ms, expires_at_ms, resolved_at_ms, resolution_detail
+                   FROM project_quarantines
+                  WHERE project_id = ?1
+                    AND repair_issue_number = ?2
+                    AND (resolved_at_ms IS NULL OR affected_workitems_json != '[]')
+                  ORDER BY quarantined_at_ms DESC
+                  LIMIT 1",
+                params![project_id, repair_issue_number as i64],
+                row_to_project_quarantine,
+            )
+            .optional()?;
+        let Some(mut row) = found else {
+            tx.commit()?;
+            return Ok(None);
+        };
+        self.conn.execute(
+            "UPDATE project_quarantines
+                SET resolved_at_ms = COALESCE(resolved_at_ms, ?2),
+                    resolution_detail = COALESCE(resolution_detail, ?3),
+                    affected_workitems_json = '[]'
+              WHERE quarantine_id = ?1",
+            params![row.quarantine_id, now_ms, detail],
+        )?;
+        if row.resolved_at_ms.is_none() {
+            row.resolved_at_ms = Some(now_ms);
+            row.resolution_detail = Some(detail.to_string());
+        }
+        tx.commit()?;
+        self.bump_ui_change();
+        Ok(Some(row))
+    }
+
+    /// Resolve all active quarantines for `project_id` (e.g. after deterministic host recovery).
+    pub fn resolve_active_project_quarantines(
+        &self,
+        project_id: &str,
+        now_ms: i64,
+        detail: &str,
+    ) -> Result<Vec<ProjectQuarantineRow>, LedgerError> {
+        let tx = ImmediateTx::begin(&self.conn)?;
+        let mut stmt = self.conn.prepare(
+            "SELECT quarantine_id, project_id, cluster_key, fault_code, action_kind, summary,
+                    repair_issue_number, affected_workitems_json,
+                    quarantined_at_ms, expires_at_ms, resolved_at_ms, resolution_detail
+               FROM project_quarantines
+              WHERE project_id = ?1 AND resolved_at_ms IS NULL",
+        )?;
+        let mut rows: Vec<ProjectQuarantineRow> = stmt
+            .query_map(params![project_id], row_to_project_quarantine)?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(stmt);
+        for row in &mut rows {
+            self.conn.execute(
+                "UPDATE project_quarantines
+                    SET resolved_at_ms = ?2, resolution_detail = ?3
+                  WHERE quarantine_id = ?1",
+                params![row.quarantine_id, now_ms, detail],
+            )?;
+            row.resolved_at_ms = Some(now_ms);
+            row.resolution_detail = Some(detail.to_string());
+        }
+        tx.commit()?;
+        if !rows.is_empty() {
+            self.bump_ui_change();
+        }
+        Ok(rows)
+    }
+
+    /// Query recent failed runs for `project_id` since `since_ms` for failure-cluster evaluation.
+    pub fn query_recent_project_failures(
+        &self,
+        project_id: &str,
+        since_ms: i64,
+        limit: usize,
+    ) -> Result<Vec<tsf_policy::self_healing::RecentProjectFailure>, LedgerError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT r.workitem_id, r.run_ulid, r.fault_code, r.failure_sig_hash,
+                    COALESCE(f.summary_text, ''), COALESCE(r.finished_at_ms, r.started_at_ms)
+               FROM runs r
+               LEFT JOIN runs_fts f ON f.run_ulid = r.run_ulid
+              WHERE r.project_id = ?1
+                AND r.fault_code IS NOT NULL
+                AND COALESCE(r.finished_at_ms, r.started_at_ms) >= ?2
+              ORDER BY COALESCE(r.finished_at_ms, r.started_at_ms) DESC
+              LIMIT ?3",
+        )?;
+        let rows = stmt
+            .query_map(params![project_id, since_ms, limit as i64], |r| {
+                let workitem_id: String = r.get(0)?;
+                let run_ulid: String = r.get(1)?;
+                let raw_fault: String = r.get(2)?;
+                let sig: Option<String> = r.get(3)?;
+                let summary: String = r.get(4)?;
+                let finished_at_ms: i64 = r.get(5)?;
+                Ok((workitem_id, run_ulid, raw_fault, sig, summary, finished_at_ms))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut out = Vec::with_capacity(rows.len());
+        for (workitem_id, run_ulid, raw_fault, failure_sig_hash, summary, finished_at_ms) in rows {
+            if let Ok(fault_code) = raw_fault.parse::<tsf_policy::fault::FaultCode>() {
+                out.push(tsf_policy::self_healing::RecentProjectFailure {
+                    workitem_id,
+                    run_ulid,
+                    fault_code,
+                    failure_sig_hash,
+                    failing_step: None,
+                    summary,
+                    finished_at_ms,
+                });
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// Durable project failure-cluster quarantine record persisted in `runs-ledger.db` (ADR-0025).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectQuarantineRow {
+    pub quarantine_id: String,
+    pub project_id: String,
+    pub cluster_key: String,
+    pub fault_code: String,
+    pub action_kind: String,
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repair_issue_number: Option<u64>,
+    #[serde(default)]
+    pub affected_workitems: Vec<String>,
+    pub quarantined_at_ms: i64,
+    pub expires_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolution_detail: Option<String>,
+}
+
+fn row_to_project_quarantine(
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<ProjectQuarantineRow> {
+    let repair_num: Option<i64> = row.get(6)?;
+    let affected_json: String = row.get(7)?;
+    let affected_workitems: Vec<String> =
+        serde_json::from_str(&affected_json).unwrap_or_default();
+    Ok(ProjectQuarantineRow {
+        quarantine_id: row.get(0)?,
+        project_id: row.get(1)?,
+        cluster_key: row.get(2)?,
+        fault_code: row.get(3)?,
+        action_kind: row.get(4)?,
+        summary: row.get(5)?,
+        repair_issue_number: repair_num.and_then(|n| u64::try_from(n).ok()),
+        affected_workitems,
+        quarantined_at_ms: row.get(8)?,
+        expires_at_ms: row.get(9)?,
+        resolved_at_ms: row.get(10)?,
+        resolution_detail: row.get(11)?,
+    })
 }
 
 pub(crate) struct ImmediateTx<'a> {
@@ -3904,6 +4263,25 @@ CREATE TABLE IF NOT EXISTS runner_vm_ownership (
     created_at_ms     INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_runner_vm_ownership_run_ulid ON runner_vm_ownership(run_ulid);
+"#;
+
+const SCHEMA_PROJECT_QUARANTINES_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS project_quarantines (
+    quarantine_id           TEXT PRIMARY KEY,
+    project_id              TEXT NOT NULL,
+    cluster_key             TEXT NOT NULL,
+    fault_code              TEXT NOT NULL,
+    action_kind             TEXT NOT NULL,
+    summary                 TEXT NOT NULL,
+    repair_issue_number     INTEGER,
+    affected_workitems_json TEXT NOT NULL,
+    quarantined_at_ms       INTEGER NOT NULL,
+    expires_at_ms           INTEGER NOT NULL,
+    resolved_at_ms          INTEGER,
+    resolution_detail       TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_project_quarantines_active
+    ON project_quarantines(project_id, resolved_at_ms, expires_at_ms DESC);
 "#;
 
 fn upsert_run_conn(

@@ -4056,6 +4056,7 @@ impl ReapOrphanRunExecutor for RunnerReapOrphanExecutor {
 pub struct LiveCheckEffectsPublisher {
     ledger: Arc<Mutex<RunsLedger>>,
     github: Option<Arc<dyn CheckPublishSurface>>,
+    human_surface: Option<Arc<dyn tsf_adapters::github::HumanSurface>>,
     git_host: Option<Arc<dyn GitHost>>,
     git_hosts: std::collections::BTreeMap<GitHostId, Arc<dyn GitHost>>,
     ops_sink: Option<Arc<dyn OpsAlertSink>>,
@@ -4183,12 +4184,21 @@ impl LiveCheckEffectsPublisher {
         Self {
             ledger,
             github,
+            human_surface: None,
             git_host: None,
             git_hosts: std::collections::BTreeMap::new(),
             ops_sink,
             state_dir: None,
             circuit_breaker: None,
         }
+    }
+
+    pub fn with_human_surface(
+        mut self,
+        human_surface: Arc<dyn tsf_adapters::github::HumanSurface>,
+    ) -> Self {
+        self.human_surface = Some(human_surface);
+        self
     }
 
     pub fn with_git_host(mut self, git_host: Arc<dyn GitHost>) -> Self {
@@ -4673,7 +4683,247 @@ impl LiveCheckEffectsPublisher {
     async fn trigger_post_persist_alerts(&self, input: &PublishCheckEffectsInput, repo_slug: &str) {
         let is_base_break = input.fault_code == Some(FaultCode::BaseBranchBroken)
             || (input.is_base_check && input.conclusion != CheckRunConclusion::Success);
-        if is_base_break && let Some(breaker) = &self.circuit_breaker {
+
+        // ADR-0025 (Fix #66): Cross-ticket failure-cluster quarantine & automatic CI/env self-healing.
+        let mut self_heal_ticket_opened_for_base_break = false;
+        if input.conclusion != CheckRunConclusion::Success
+            && let Some(ref sd) = self.state_dir
+        {
+            let repo_cfg = BareMirrorStore::in_state_dir(sd)
+                .read_blob(&input.owner, &input.repo, "HEAD", ".tsf.toml")
+                .ok()
+                .flatten()
+                .and_then(|b| String::from_utf8(b).ok())
+                .and_then(|s| RepoConfig::from_toml_str(&s).ok());
+            if let Some(cfg) = repo_cfg.filter(|c| c.self_healing.enabled) {
+                let now_ms = current_unix_ms();
+                let since_ms = now_ms.saturating_sub(cfg.self_healing.effective_window_ms());
+                let recent_failures = {
+                    let guard = self.ledger.lock().expect("poisoned RunsLedger mutex");
+                    guard
+                        .query_recent_project_failures(&input.project_id, since_ms, 100)
+                        .unwrap_or_default()
+                };
+                let base_break = is_base_break.then(|| tsf_policy::self_healing::BaseBreakTrigger {
+                    workitem_id: input.workitem_id.clone(),
+                    base_sha: input.head_sha.clone(),
+                    failing_step: input.failing_step.clone(),
+                    failure_sig_hash: input.failure_sig_hash.clone(),
+                    summary: input.summary.clone(),
+                });
+                let decision = tsf_policy::self_healing::evaluate_failure_cluster(
+                    &recent_failures,
+                    base_break.as_ref(),
+                    &cfg.self_healing,
+                    cfg.ci_automation.enabled,
+                    now_ms,
+                );
+                if let tsf_policy::self_healing::FailureClusterDecision::Quarantine {
+                    cluster_key,
+                    fault_code,
+                    affected_workitems,
+                    action,
+                } = decision
+                {
+                    let existing_active = {
+                        let guard = self.ledger.lock().expect("poisoned RunsLedger mutex");
+                        guard
+                            .active_project_quarantine(&input.project_id, now_ms)
+                            .ok()
+                            .flatten()
+                            .filter(|q| q.cluster_key == cluster_key)
+                    };
+                    if let Some(existing) = existing_active {
+                        let guard = self.ledger.lock().expect("poisoned RunsLedger mutex");
+                        let _ = guard.record_quarantine_parked_workitem(
+                            &existing.quarantine_id,
+                            &input.workitem_id,
+                        );
+                        if is_base_break && existing.repair_issue_number.is_some() {
+                            self_heal_ticket_opened_for_base_break = true;
+                        }
+                    } else {
+                        let expires_at_ms =
+                            now_ms.saturating_add(cfg.self_healing.effective_quarantine_ttl_ms());
+                        let quarantine_id = format!("q-{}-{}", input.run_id, now_ms);
+                        match action {
+                            tsf_policy::self_healing::SelfHealAction::RunHostEnvSelfHeal {
+                                ref summary,
+                            } => {
+                                let disk_ok = free_bytes_at(sd).is_ok_and(|free| {
+                                    free >= tsf_adapters::host_checks::DEFAULT_SSD_FLOOR_GIB
+                                        * GIB_BYTES
+                                });
+                                let docker_ok = std::process::Command::new("docker")
+                                    .args(["info", "--format", "{{.ServerVersion}}"])
+                                    .output()
+                                    .is_ok_and(|o| o.status.success());
+                                if disk_ok && docker_ok {
+                                    tracing::info!(
+                                        project_id = %input.project_id,
+                                        cluster_key = %cluster_key,
+                                        "deterministic host self-check passed during RunnerEnv cluster; clearing transient cluster without lingering quarantine"
+                                    );
+                                } else {
+                                    let row = tsf_adapters::ledger::ProjectQuarantineRow {
+                                        quarantine_id,
+                                        project_id: input.project_id.clone(),
+                                        cluster_key: cluster_key.clone(),
+                                        fault_code: fault_code.as_str().into(),
+                                        action_kind: action.kind_str().into(),
+                                        summary: summary.clone(),
+                                        repair_issue_number: None,
+                                        affected_workitems,
+                                        quarantined_at_ms: now_ms,
+                                        expires_at_ms,
+                                        resolved_at_ms: None,
+                                        resolution_detail: None,
+                                    };
+                                    let inserted = {
+                                        let guard =
+                                            self.ledger.lock().expect("poisoned RunsLedger mutex");
+                                        guard.upsert_active_project_quarantine(&row).unwrap_or(false)
+                                    };
+                                    if inserted && let Some(sink) = &self.ops_sink {
+                                        let _ = sink
+                                            .report_ops_fault(OpsFaultReport {
+                                                fault_code,
+                                                summary: format!(
+                                                    "Project '{}' quarantined on RunnerEnv cluster '{cluster_key}'",
+                                                    input.project_id
+                                                ),
+                                                detail: format!(
+                                                    "{summary}\nhost_check: disk_ok={disk_ok}, docker_ok={docker_ok}"
+                                                ),
+                                                occurred_at_utc: current_utc_rfc3339(),
+                                            })
+                                            .await;
+                                    }
+                                }
+                            }
+                            tsf_policy::self_healing::SelfHealAction::OpenCiRepairTicket {
+                                ref failing_step,
+                                ref failure_summary,
+                                allow_workflow_edit,
+                            } => {
+                                let (title, body) =
+                                    tsf_policy::self_healing::render_self_heal_repair_issue(
+                                        &tsf_policy::self_healing::SelfHealRepairIssueInput {
+                                            repo_slug,
+                                            cluster_key: &cluster_key,
+                                            fault_code,
+                                            failing_step: failing_step.as_deref(),
+                                            failure_summary,
+                                            affected_workitems: &affected_workitems,
+                                            base_branch: &cfg.git.base_branch,
+                                            base_sha: &input.head_sha,
+                                            allow_workflow_edit,
+                                            ci_workflow_path: cfg
+                                                .governance
+                                                .effective_ci_parity_workflow_path(),
+                                        },
+                                    );
+                                let mut repair_issue_number = None;
+                                if let Some(ref gh) = self.human_surface {
+                                    let labels = vec![
+                                        "tsf:ready".to_string(),
+                                        tsf_policy::self_healing::SELF_HEAL_LABEL.to_string(),
+                                    ];
+                                    match gh
+                                        .create_sub_issue_ticket(
+                                            &input.owner,
+                                            &input.repo,
+                                            &title,
+                                            &body,
+                                            &labels,
+                                        )
+                                        .await
+                                    {
+                                        Ok(created) => {
+                                            repair_issue_number = Some(created.number);
+                                            if is_base_break {
+                                                self_heal_ticket_opened_for_base_break = true;
+                                            }
+                                            tracing::info!(
+                                                project_id = %input.project_id,
+                                                cluster_key = %cluster_key,
+                                                repair_issue = created.number,
+                                                "opened deduplicated tsf:self-heal repair ticket and quarantined unrelated feature dispatch (ADR-0025)"
+                                            );
+                                        }
+                                        Err(err) => {
+                                            tracing::warn!(
+                                                project_id = %input.project_id,
+                                                cluster_key = %cluster_key,
+                                                error = %err,
+                                                "failed to open tsf:self-heal repair issue"
+                                            );
+                                        }
+                                    }
+                                }
+                                let row = tsf_adapters::ledger::ProjectQuarantineRow {
+                                    quarantine_id,
+                                    project_id: input.project_id.clone(),
+                                    cluster_key: cluster_key.clone(),
+                                    fault_code: fault_code.as_str().into(),
+                                    action_kind: action.kind_str().into(),
+                                    summary: failure_summary.clone(),
+                                    repair_issue_number,
+                                    affected_workitems,
+                                    quarantined_at_ms: now_ms,
+                                    expires_at_ms,
+                                    resolved_at_ms: None,
+                                    resolution_detail: None,
+                                };
+                                let guard = self.ledger.lock().expect("poisoned RunsLedger mutex");
+                                let _ = guard.upsert_active_project_quarantine(&row);
+                            }
+                            tsf_policy::self_healing::SelfHealAction::PauseAndAlertOps {
+                                ref summary,
+                            } => {
+                                let row = tsf_adapters::ledger::ProjectQuarantineRow {
+                                    quarantine_id,
+                                    project_id: input.project_id.clone(),
+                                    cluster_key: cluster_key.clone(),
+                                    fault_code: fault_code.as_str().into(),
+                                    action_kind: action.kind_str().into(),
+                                    summary: summary.clone(),
+                                    repair_issue_number: None,
+                                    affected_workitems,
+                                    quarantined_at_ms: now_ms,
+                                    expires_at_ms,
+                                    resolved_at_ms: None,
+                                    resolution_detail: None,
+                                };
+                                let inserted = {
+                                    let guard =
+                                        self.ledger.lock().expect("poisoned RunsLedger mutex");
+                                    guard.upsert_active_project_quarantine(&row).unwrap_or(false)
+                                };
+                                if inserted && let Some(sink) = &self.ops_sink {
+                                    let _ = sink
+                                        .report_ops_fault(OpsFaultReport {
+                                            fault_code,
+                                            summary: format!(
+                                                "Project '{}' quarantined on failure cluster '{cluster_key}'",
+                                                input.project_id
+                                            ),
+                                            detail: summary.clone(),
+                                            occurred_at_utc: current_utc_rfc3339(),
+                                        })
+                                        .await;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if is_base_break
+            && !self_heal_ticket_opened_for_base_break
+            && let Some(breaker) = &self.circuit_breaker
+        {
             let _ = breaker
                 .evaluate_and_trip_if_needed(
                     &input.project_id,

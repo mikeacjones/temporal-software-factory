@@ -382,10 +382,30 @@ impl WorkItemContextFetcher for LiveWorkItemContextFetcher {
                 )));
             };
 
-            // 2. Fetch active `<project>/discoveries` from `RunsLedger`.
+            // 2. Fetch active `<project>/discoveries` & check active project failure-cluster
+            //    quarantine (`ADR-0025`, Fix #66) from `RunsLedger`.
             let now_ms = current_unix_ms();
+            let mut open_blockers = open_blockers;
             let discoveries: Vec<PromptDiscoveryInput> = {
                 let guard = self.ledger.lock().expect("poisoned RunsLedger mutex");
+                if let Ok(Some(quarantine)) =
+                    guard.active_project_quarantine(&input.project_id, now_ms)
+                    && quarantine.repair_issue_number != Some(input.issue_number)
+                {
+                    let _ = guard.record_quarantine_parked_workitem(
+                        &quarantine.quarantine_id,
+                        &input.workitem_id,
+                    );
+                    tracing::info!(
+                        project_id = %input.project_id,
+                        workitem_id = %input.workitem_id,
+                        issue_number = input.issue_number,
+                        cluster_key = %quarantine.cluster_key,
+                        repair_issue = ?quarantine.repair_issue_number,
+                        "parking non-repair WorkItem quietly while project failure-cluster quarantine is active (ADR-0025)"
+                    );
+                    open_blockers = open_blockers.max(1);
+                }
                 let rows = guard
                     .list_active_discoveries(&input.project_id, now_ms, MAX_DISCOVERIES_COUNT)
                     .map_err(|e| {

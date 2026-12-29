@@ -34,6 +34,7 @@ pub mod readiness;
 pub mod release_staging;
 pub mod review;
 pub mod rework;
+pub mod self_healing;
 pub mod skills;
 pub mod triage;
 pub mod trigger;

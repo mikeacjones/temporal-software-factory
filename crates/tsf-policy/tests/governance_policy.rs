@@ -109,13 +109,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
     assert!(!cargo_pkgs.contains("local-workspace-crate"));
     assert!(cargo_pkgs.contains("serde"));
 
-    let blood_lock = r#"
-[[package]]
-name = "blood-json"
-version = "0.1.0"
-"#;
+    let blood_lock = r#"Lock {
+  deps: [
+    LockedDep {
+      name: "verify"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.25"
+    }
+  ]
+}"#;
     let blood_pkgs = extract_lockfile_packages("package.lock", blood_lock);
-    assert!(blood_pkgs.contains("blood-json"));
+    assert!(blood_pkgs.contains("verify"));
 
     let zig_zon = r#".{
     .name = "temporal_sdk_zig",

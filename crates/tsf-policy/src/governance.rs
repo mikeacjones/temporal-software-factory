@@ -374,6 +374,30 @@ fn extract_blood_package_lock(content: &str) -> BTreeSet<String> {
         }
         return out;
     }
+    // Blood native `Lock { deps: [ LockedDep { name: "verify" ... } ] }` syntax
+    if trimmed.contains("LockedDep") {
+        let mut in_locked_dep = false;
+        for raw in content.lines() {
+            let line = raw.trim();
+            if line.starts_with("LockedDep") {
+                in_locked_dep = true;
+                continue;
+            }
+            if in_locked_dep && line.starts_with('}') {
+                in_locked_dep = false;
+                continue;
+            }
+            if in_locked_dep
+                && let Some(rest) = line.strip_prefix("name:")
+            {
+                let n = rest.trim().trim_end_matches(',').trim_matches('"').trim_matches('\'').trim();
+                if !n.is_empty() {
+                    out.insert(n.to_string());
+                }
+            }
+        }
+        return out;
+    }
     // TOML-like `[[package]]` / `[packages.<name>]`
     let mut in_pkg = false;
     for raw in content.lines() {

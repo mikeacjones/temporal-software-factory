@@ -910,6 +910,10 @@ async fn run_worker_daemon(args: WorkerArgs) -> Result<(), CliError> {
         .with_state_dir(state_dir.clone())
         .with_circuit_breaker(Arc::clone(&circuit_breaker))
         .with_git_hosts(git_hosts_registry.clone());
+        if let Some(gh) = gh_client.as_ref() {
+            check_publisher =
+                check_publisher.with_human_surface(Arc::clone(gh) as Arc<dyn HumanSurface>);
+        }
         if let Some(git_host) = git_host_opt.as_ref() {
             check_publisher = check_publisher.with_git_host(Arc::clone(git_host));
         }
