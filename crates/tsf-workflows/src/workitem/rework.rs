@@ -292,7 +292,7 @@ pub(crate) async fn run_rework_task(
             prompt: step_user,
             context_markdown: Some(context.prompt_packet_md.clone()),
             pool: input.default_pool,
-            timeout_minutes: Some(8),
+            timeout_minutes: Some(12),
             extra_refspecs: extra_refspecs.clone(),
             checkout_target: checkout_target.clone(),
             immutable_globs: Vec::new(),
