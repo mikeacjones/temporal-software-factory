@@ -271,6 +271,8 @@ fn executed_test_count_parser_and_stage1_evaluator_enforce_change_kind_red_on_ba
                 suggestion: Some("clamp to 1ms".into()),
             }],
         },
+        rework_mode: Default::default(),
+        accumulated_invariants: Vec::new(),
         prior_attempts: Vec::new(),
         discoveries: Vec::new(),
     });

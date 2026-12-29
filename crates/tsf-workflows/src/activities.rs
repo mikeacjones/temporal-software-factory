@@ -1081,6 +1081,8 @@ pub struct FetchReworkContextInput {
     pub attempt_in_epoch: u8,
     pub max_attempts_in_epoch: u8,
     pub trigger: ReworkTriggerSpec,
+    #[serde(default)]
+    pub rework_mode: tsf_policy::rework::ReworkMode,
 }
 
 /// Output from `OrchestratorActivities::fetch_rework_context`.
@@ -1108,6 +1110,10 @@ pub struct FetchReworkContextOutput {
     pub contract_sha256: Option<String>,
     #[serde(default)]
     pub verification_contract: Option<VerificationContract>,
+    #[serde(default)]
+    pub thrash_detected: bool,
+    #[serde(default)]
+    pub included_invariants: usize,
 }
 
 /// Activity contract executed on disposable Runner workers (`runner-linux`, `runner-macos`).

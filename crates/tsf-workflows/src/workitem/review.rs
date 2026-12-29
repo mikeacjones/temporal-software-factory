@@ -2610,6 +2610,8 @@ async fn finish_automated_review_run_inner(
                     && input.autonomy_mode == AutonomyMode::AutonomousSquash
                     && tsf_policy::readiness::is_wayfinder_docs_branch(Some(&context.head_branch))
                     && ctx.patched("fix-autonomous-wayfinder-docs-pr-merge-v1");
+                let rework_escalation_patch = (!is_clean || arbiter_rework_findings.is_some())
+                    && ctx.patched(super::FIX_REWORK_ESCALATION_CONVERGENCE_PATCH);
 
                 ctx.state_mut(|s| {
                     s.consecutive_runner_faults = 0;
@@ -2635,12 +2637,13 @@ async fn finish_automated_review_run_inner(
                         s.phase_label = "review_changes_requested".into();
                         s.last_fault_code = Some(FaultCode::ReviewChangesRequested);
                         s.stall_deadline_ms = None;
-                        s.try_wake_automated_rework(
+                        s.try_wake_automated_rework_with_escalation(
                             FaultCode::ReviewChangesRequested,
                             ReworkTriggerSpec::AutomatedReviewBlocking {
                                 findings: rework_findings,
                             },
                             false,
+                            rework_escalation_patch,
                         );
                         return;
                     }
@@ -2820,12 +2823,13 @@ async fn finish_automated_review_run_inner(
                                 s.last_fault_code = Some(FaultCode::ReviewChangesRequested);
                                 s.stall_deadline_ms = None;
                                 if input.enable_rework_execution && !s.paused {
-                                    s.try_wake_automated_rework(
+                                    s.try_wake_automated_rework_with_escalation(
                                         FaultCode::ReviewChangesRequested,
                                         ReworkTriggerSpec::AutomatedReviewBlocking {
                                             findings: blocking_findings,
                                         },
                                         false,
+                                        rework_escalation_patch,
                                     );
                                 }
                             }
@@ -3462,19 +3466,21 @@ pub(crate) async fn run_external_ci_gate_task(
             });
         }
         tsf_policy::external_ci::ExternalCiEvaluation::Failed { failed_checks, .. } => {
+            let escalation_enabled = ctx.patched(super::FIX_REWORK_ESCALATION_CONVERGENCE_PATCH);
             ctx.state_mut(|s| {
                 s.pending_external_ci_gate = None;
                 s.phase_label = "external_ci_failed".into();
                 s.last_fault_code = Some(FaultCode::CheckFailed);
                 s.stall_deadline_ms = None;
                 if input.enable_rework_execution && !s.paused {
-                    s.try_wake_automated_rework(
+                    s.try_wake_automated_rework_with_escalation(
                         FaultCode::CheckFailed,
                         ReworkTriggerSpec::ExternalCiFailed {
                             head_sha: gate.head_sha.clone(),
                             failed_checks,
                         },
                         false,
+                        escalation_enabled,
                     );
                 } else {
                     s.halted = true;

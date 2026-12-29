@@ -424,6 +424,8 @@ impl ScriptedRegressionActivities {
             broker_context: Default::default(),
             contract_sha256: c_sha,
             verification_contract: vc,
+            thrash_detected: false,
+            included_invariants: 0,
         })
     }
 

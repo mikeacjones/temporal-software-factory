@@ -724,8 +724,14 @@ pub(crate) async fn handle_coding_agent_failure(
         }
         let trigger = pending.trigger.clone();
         let allow_rebase = pending.allow_force_with_lease_rebase;
+        let escalation_enabled = ctx.patched(super::FIX_REWORK_ESCALATION_CONVERGENCE_PATCH);
         ctx.state_mut(|s| {
-            s.try_wake_automated_rework(fault_code, trigger, allow_rebase);
+            s.try_wake_automated_rework_with_escalation(
+                fault_code,
+                trigger,
+                allow_rebase,
+                escalation_enabled,
+            );
         });
         return Ok(());
     }

@@ -710,6 +710,11 @@ this child can start, e.g. cross-epic prerequisites), and \
 include a complete VerificationContract (expected_change_kind, >= 1 non-empty executable verifications, \
 must_touch_globs / must_not_modify_globs invariance boundaries, explicit target filepaths and public \
 interfaces whenever downstream children depend on it, and balanced positive/negative behavioral_criteria). \
+Vertical-slice complexity ceiling: keep every ChildSpec narrowly focused on 1..=2 cohesive behaviors so \
+each PR converges cleanly under cold adversarial verification — NEVER bundle 4+ tightly coupled stateful \
+runtime/engine subsystems (for example, journal/replay core + timers + activities + cancellation scopes + \
+patching + failure routing) into a single monolithic ChildSpec; instead create a foundational ChildSpec \
+for the core state-machine/replay invariant first and layer additional capabilities on top via depends_on. \
 Host-enforced ForbiddenPath guardrails: (1) agent runs may NEVER modify `.github/workflows/**` or `.agents/**`, \
 so NEVER put `.github/workflows/**` in must_touch_globs or require editing workflow YAML in a ChildSpec — wire \
 new verification through repo scripts or additive checks and note any human-only CI workflow \

@@ -464,6 +464,7 @@ cmd = "blood test"
 
 [models]
 default = "gemini-4-neon-high"
+rework_escalation = ["gemini-4-carbon-high", "gemini-4-carbon-medium"]
 automated_review = "agy/gemini-4-carbon-high"
 adversarial_verify = { model = "gemini-4-carbon-high", harness = "agy", effort = "high" }
 explore = "gemini-helium-high"
@@ -483,6 +484,15 @@ judgement_call_arbiter = "gemini-helium-medium"
     assert_eq!(impl_cands[0].family, ModelFamily::Gemini);
     assert_eq!(impl_cands[0].pool, QuotaPool::AgyGemini);
     assert_eq!(impl_cands[0].effort, ReasoningEffort::High);
+
+    // Rework escalation resolves explicit Carbon High -> Carbon Medium fallback list
+    let esc_cands =
+        StageModelsConfig::resolve_layered(None, Some(repo_models), Some("rework_escalation"));
+    assert_eq!(esc_cands.len(), 2);
+    assert_eq!(esc_cands[0].model, "gemini-4-carbon-high");
+    assert_eq!(esc_cands[0].effort, ReasoningEffort::High);
+    assert_eq!(esc_cands[1].model, "gemini-4-carbon-medium");
+    assert_eq!(esc_cands[1].effort, ReasoningEffort::Medium);
 
     // Cold review & adversarial resolve to Carbon (supporting both snake_case and legacy lowercase)
     let rev_cands =

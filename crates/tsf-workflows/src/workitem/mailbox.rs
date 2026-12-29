@@ -23,10 +23,11 @@ use super::agent_lifecycle::ActiveChildRun;
 use super::feature_planning::ApproveFeaturePlanSignal;
 use super::wayfinder::PendingWayfinder;
 use super::{
-    CompanionWorkItemState, MAX_CONFLICT_REWORK_PER_EPOCH, MAX_REWORK_ATTEMPTS_PER_EPOCH,
-    PendingAdversarial, PendingCheck, PendingClimb, PendingExplore, PendingLifecycleEffect,
-    PendingReview, PendingRework, PendingSkipReview, PendingSkipVerify,
-    RejectedClarificationNotice, WorkItemSignal, WorkItemWorkflow, scoped_review_idempotency_key,
+    CompanionWorkItemState, MAX_AUTONOMOUS_REWORK_ATTEMPTS_PER_EPOCH,
+    MAX_CONFLICT_REWORK_PER_EPOCH, MAX_REWORK_ATTEMPTS_PER_EPOCH, PendingAdversarial, PendingCheck,
+    PendingClimb, PendingExplore, PendingLifecycleEffect, PendingReview, PendingRework,
+    PendingSkipReview, PendingSkipVerify, RejectedClarificationNotice, WorkItemSignal,
+    WorkItemWorkflow, scoped_review_idempotency_key,
 };
 
 fn cancel_non_coding(active_run: ActiveChildRun<'_>) -> bool {
@@ -200,6 +201,7 @@ impl WorkItemWorkflow {
             attempt_in_epoch: 0,
             max_attempts_in_epoch: MAX_REWORK_ATTEMPTS_PER_EPOCH,
             allow_force_with_lease_rebase: allow_rebase,
+            rework_mode: tsf_policy::rework::ReworkMode::Incremental,
         }
     }
 
@@ -252,20 +254,46 @@ impl WorkItemWorkflow {
         }
     }
 
-    /// Attempt to schedule an automated `Rework` Run (`+1` strike up to `3` per epoch),
-    /// halting at `PolicyStop:ReworkCapReached` when `rework_attempts_in_epoch >= 3`.
+    /// Attempt to schedule an automated `Rework` Run (`+1` strike up to `3` per epoch, or `4`
+    /// with a dedicated Final Autonomous Arbiter slot under `autonomous_squash` when
+    /// `escalation_enabled` is true, ADR-0027), halting at `PolicyStop:ReworkCapReached` when
+    /// exhausted.
+    #[allow(dead_code)]
     pub(crate) fn try_wake_automated_rework(
         &mut self,
         triggering_fault: FaultCode,
         trigger: ReworkTriggerSpec,
         allow_force_with_lease_rebase: bool,
     ) {
+        self.try_wake_automated_rework_with_escalation(
+            triggering_fault,
+            trigger,
+            allow_force_with_lease_rebase,
+            false,
+        );
+    }
+
+    pub(crate) fn try_wake_automated_rework_with_escalation(
+        &mut self,
+        triggering_fault: FaultCode,
+        trigger: ReworkTriggerSpec,
+        allow_force_with_lease_rebase: bool,
+        escalation_enabled: bool,
+    ) {
         let Some(pr_num) = self.resolve_pr_number(None) else {
             return;
         };
         let issue_num = self.resolve_issue_number(None);
 
-        if self.rework_attempts_in_epoch >= MAX_REWORK_ATTEMPTS_PER_EPOCH {
+        let max_attempts = if escalation_enabled
+            && self.autonomy_mode == Some(AutonomyMode::AutonomousSquash)
+        {
+            MAX_AUTONOMOUS_REWORK_ATTEMPTS_PER_EPOCH
+        } else {
+            MAX_REWORK_ATTEMPTS_PER_EPOCH
+        };
+
+        if self.rework_attempts_in_epoch >= max_attempts {
             self.halted = true;
             self.phase_label = "halted".into();
             self.last_fault_code = Some(FaultCode::ReworkCapReached);
@@ -275,8 +303,13 @@ impl WorkItemWorkflow {
                 issue_number: issue_num,
                 trigger,
                 attempt_in_epoch: 1,
-                max_attempts_in_epoch: MAX_REWORK_ATTEMPTS_PER_EPOCH,
+                max_attempts_in_epoch: max_attempts,
                 allow_force_with_lease_rebase,
+                rework_mode: if escalation_enabled {
+                    tsf_policy::rework::ReworkMode::FinalArbiter
+                } else {
+                    tsf_policy::rework::ReworkMode::Incremental
+                },
             });
             let target_num = issue_num.unwrap_or(pr_num);
             self.pending_lifecycle_effects
@@ -285,20 +318,30 @@ impl WorkItemWorkflow {
                     pr_number: Some(pr_num),
                     triggering_fault,
                     attempts: self.rework_attempts_in_epoch,
-                    max_attempts: MAX_REWORK_ATTEMPTS_PER_EPOCH,
+                    max_attempts,
                 });
             return;
         }
 
         self.rework_attempts_in_epoch = self.rework_attempts_in_epoch.saturating_add(1);
+        let rework_mode = if !escalation_enabled {
+            tsf_policy::rework::ReworkMode::Incremental
+        } else if self.rework_attempts_in_epoch >= max_attempts {
+            tsf_policy::rework::ReworkMode::FinalArbiter
+        } else if self.rework_attempts_in_epoch >= MAX_REWORK_ATTEMPTS_PER_EPOCH {
+            tsf_policy::rework::ReworkMode::ArchitecturalEscalation
+        } else {
+            tsf_policy::rework::ReworkMode::Incremental
+        };
         self.phase_label = "rework_queued".into();
         self.pending_rework = Some(PendingRework {
             pr_number: pr_num,
             issue_number: issue_num,
             trigger,
             attempt_in_epoch: self.rework_attempts_in_epoch,
-            max_attempts_in_epoch: MAX_REWORK_ATTEMPTS_PER_EPOCH,
+            max_attempts_in_epoch: max_attempts,
             allow_force_with_lease_rebase,
+            rework_mode,
         });
     }
 
@@ -338,6 +381,7 @@ impl WorkItemWorkflow {
                 attempt_in_epoch: self.rework_attempts_in_epoch,
                 max_attempts_in_epoch: MAX_REWORK_ATTEMPTS_PER_EPOCH,
                 allow_force_with_lease_rebase: rebase_allowed,
+                rework_mode: tsf_policy::rework::ReworkMode::Incremental,
             });
         }
     }
@@ -640,6 +684,7 @@ impl WorkItemWorkflow {
                                 attempt_in_epoch: 0,
                                 max_attempts_in_epoch: MAX_REWORK_ATTEMPTS_PER_EPOCH,
                                 allow_force_with_lease_rebase: false,
+                                rework_mode: tsf_policy::rework::ReworkMode::Incremental,
                             });
                         } else if let Some(sha) = self.active_head_sha.clone() {
                             self.pending_check = Some(PendingCheck {
@@ -1042,6 +1087,7 @@ impl WorkItemWorkflow {
                                             attempt_in_epoch: self.rework_attempts_in_epoch,
                                             max_attempts_in_epoch: MAX_REWORK_ATTEMPTS_PER_EPOCH,
                                             allow_force_with_lease_rebase: false,
+                                            rework_mode: tsf_policy::rework::ReworkMode::Incremental,
                                         });
                                     } else if (self.has_tsf_ready_label
                                         || sig.has_tsf_ready_label == Some(true)
@@ -1655,6 +1701,8 @@ impl WorkItemWorkflow {
                                                 max_attempts_in_epoch:
                                                     MAX_REWORK_ATTEMPTS_PER_EPOCH,
                                                 allow_force_with_lease_rebase: false,
+                                                rework_mode:
+                                                    tsf_policy::rework::ReworkMode::Incremental,
                                             });
                                         } else {
                                             self.pending_implement = Some(issue_num);
@@ -1717,6 +1765,7 @@ impl WorkItemWorkflow {
                                         attempt_in_epoch: self.rework_attempts_in_epoch,
                                         max_attempts_in_epoch: MAX_REWORK_ATTEMPTS_PER_EPOCH,
                                         allow_force_with_lease_rebase: false,
+                                        rework_mode: tsf_policy::rework::ReworkMode::Incremental,
                                     });
                                 } else if (self.has_tsf_ready_label
                                     || sig.has_tsf_ready_label == Some(true)

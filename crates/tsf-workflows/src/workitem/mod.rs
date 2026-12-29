@@ -96,6 +96,18 @@ pub const DEFAULT_CONTINUE_AS_NEW_EVENTS: u32 = 500;
 /// `PolicyStop:ReworkCapReached` (`#33`, Spec §2.1 #4, §2.3).
 pub const MAX_REWORK_ATTEMPTS_PER_EPOCH: u8 = 3;
 
+/// Maximum automated `Rework` attempts permitted in a single epoch under
+/// `AutonomyMode::AutonomousSquash`, adding one dedicated Final Autonomous Arbiter
+/// escalation pass (`[models].rework_escalation`, ADR-0027) before halting.
+pub const MAX_AUTONOMOUS_REWORK_ATTEMPTS_PER_EPOCH: u8 = 4;
+
+/// ADR-0008 replay patch ID gating ADR-0027 autonomous Stage-2 convergence:
+/// - Suppresses pre-brake `Simplify` while a PR is actively in rework or recovering from Stage-2,
+/// - Promotes thrashing / final-attempt reworks to `RoutingTier::Heavy` (`[models].rework_escalation`),
+/// - Grants a dedicated `4th` Final Autonomous Arbiter rework slot under `autonomous_squash`.
+pub(crate) const FIX_REWORK_ESCALATION_CONVERGENCE_PATCH: &str =
+    "fix-rework-escalation-convergence-v1";
+
 /// Maximum automated pre-merge base-conflict resolution `Rework` attempts per epoch (`#33`).
 pub const MAX_CONFLICT_REWORK_PER_EPOCH: u8 = 1;
 
@@ -1093,6 +1105,8 @@ pub struct PendingRework {
     pub max_attempts_in_epoch: u8,
     #[serde(default)]
     pub allow_force_with_lease_rebase: bool,
+    #[serde(default)]
+    pub rework_mode: tsf_policy::rework::ReworkMode,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2537,6 +2551,7 @@ impl WorkItemWorkflow {
                         let mut retry_automerge_candidate: Option<(u64, String, Option<String>)> =
                             None;
                         let mut pre_brake_simplify_candidate: Option<PendingSimplify> = None;
+                        let mut check_failed_rework_candidate: Option<FailedCheckContext> = None;
                         ctx.state_mut(|s| {
                             if s.paused || skip_downstream_after_cancel {
                                 return;
@@ -2778,7 +2793,18 @@ impl WorkItemWorkflow {
                                 && s.last_check_conclusion == Some(CheckRunConclusion::Failure)
                                 && let Some(failed) = s.last_failed_check.take()
                             {
-                                s.try_wake_automated_rework(
+                                check_failed_rework_candidate = Some(failed);
+                            } else if initial_kind == WorkItemKind::PrReview && !s.halted {
+                                // Standalone human PRs never auto-wake Rework on Check failure.
+                                s.phase_label = "report_only_idle".into();
+                                s.stall_deadline_ms = None;
+                            }
+                        });
+                        if let Some(failed) = check_failed_rework_candidate {
+                            let escalation_enabled =
+                                ctx.patched(FIX_REWORK_ESCALATION_CONVERGENCE_PATCH);
+                            ctx.state_mut(|s| {
+                                s.try_wake_automated_rework_with_escalation(
                                     FaultCode::CheckFailed,
                                     ReworkTriggerSpec::CheckFailed {
                                         check_run_id: failed.check_run_id,
@@ -2787,18 +2813,25 @@ impl WorkItemWorkflow {
                                         excerpt: failed.excerpt,
                                     },
                                     false,
+                                    escalation_enabled,
                                 );
-                            } else if initial_kind == WorkItemKind::PrReview && !s.halted {
-                                // Standalone human PRs never auto-wake Rework on Check failure.
-                                s.phase_label = "report_only_idle".into();
-                                s.stall_deadline_ms = None;
-                            }
+                            });
+                        }
+                        // Fix #52 & ADR-0027: Run `Simplify` BEFORE the heavy Stage-2
+                        // `AdversarialVerify` and `AutomatedReview` Brakes on fresh PRs, but
+                        // suppress pre-brake `Simplify` while the PR is actively in rework or
+                        // recovering from a Stage-2 rejection so cosmetic refactoring never
+                        // perturbs an unconverged PR mid-thrash.
+                        let suppress_rework_simplify = ctx.state(|s| {
+                            s.rework_attempts_in_epoch > 0
+                                || s.last_adversarial_conclusion
+                                    == Some(CheckRunConclusion::Failure)
+                                || s.last_review_conclusion == Some(CheckRunConclusion::Failure)
                         });
-                        // Fix #52: Run `Simplify` BEFORE the heavy Stage-2 `AdversarialVerify` and
-                        // `AutomatedReview` Brakes so clean PRs simplify once after green `Check`
-                        // and only pay the heavy Brake cost a single time instead of twice.
                         if let Some(simp) = pre_brake_simplify_candidate
                             && ctx.patched("fix-pre-brake-simplify-v1")
+                            && !(suppress_rework_simplify
+                                && ctx.patched(FIX_REWORK_ESCALATION_CONVERGENCE_PATCH))
                         {
                             ctx.state_mut(|s| {
                                 s.pending_adversarial = None;

@@ -66,6 +66,8 @@ fn rework_prompt_packet_injects_strictly_active_failure_caps_three_rollups_and_b
             exit_code: Some(1),
             excerpt: "error: expected 42, found 41 in src/client.zig:88".into(),
         },
+        rework_mode: Default::default(),
+        accumulated_invariants: vec![],
         prior_attempts: rollups,
         discoveries,
     });
@@ -125,6 +127,8 @@ fn rework_prompt_packet_injects_strictly_active_failure_caps_three_rollups_and_b
                 author: "mikeacjones".into(),
             }],
         },
+        rework_mode: Default::default(),
+        accumulated_invariants: vec![],
         prior_attempts: vec![],
         discoveries: vec![],
     });
@@ -168,6 +172,8 @@ fn rework_prompt_packet_injects_strictly_active_failure_caps_three_rollups_and_b
                 suggestion: Some("defer timer.cancel();".into()),
             }],
         },
+        rework_mode: Default::default(),
+        accumulated_invariants: vec![],
         prior_attempts: vec![],
         discoveries: vec![],
     });
@@ -204,10 +210,123 @@ fn rework_prompt_packet_injects_strictly_active_failure_caps_three_rollups_and_b
             conflicted_files: vec!["src/client.zig".into()],
             rebase_allowed: true,
         },
+        rework_mode: Default::default(),
+        accumulated_invariants: vec![],
         prior_attempts: vec![],
         discoveries: vec![],
     });
     assert!(conflict_packet.markdown.contains("base-sha-new"));
     assert!(conflict_packet.markdown.contains("src/client.zig"));
     assert!(conflict_packet.markdown.contains("NeedsClarification"));
+}
+
+#[test]
+fn rework_accumulates_stage2_invariants_detects_thrash_and_renders_final_arbiter_directive() {
+    use tsf_policy::mcp::{
+        AdversarialProbeOutcome, AdversarialProbeProposal, ReviewVerdictProposal, RunProposal,
+    };
+    use tsf_policy::rework::{
+        ReworkMode, detect_subsystem_thrash, extract_invariants_from_proposal,
+    };
+
+    let probe1 = RunProposal::AdversarialProbeResult(AdversarialProbeProposal {
+        outcome: AdversarialProbeOutcome::CounterexampleFound,
+        test_diff: Some(
+            "diff --git a/pkg/temporal/runtime_tests.blood b/pkg/temporal/runtime_tests.blood\n\
+             --- a/pkg/temporal/runtime_tests.blood\n\
+             +++ b/pkg/temporal/runtime_tests.blood\n\
+             @@ -1,2 +1,10 @@\n\
+             +priv layer ActivityTimeoutCancelRaceApp: App needs { Workflow } {\n\
+             +test \"timeout cancel race\" { assert false }\n"
+                .into(),
+        ),
+        failing_step: Some("test-vm".into()),
+        failure_excerpt: Some("timeout branch lost on ResolveActivity(Cancelled)".into()),
+    });
+    let rev2 = RunProposal::ReviewVerdict(ReviewVerdictProposal {
+        blocking: vec![ReviewFinding {
+            repo: "mikeacjones/temporal-sdk-blood".into(),
+            path: "pkg/temporal/runtime.blood".into(),
+            start_line: 617,
+            end_line: 627,
+            message: "`advance_journal_watermark` clears tentative polls causing permanent deadlock.\n\nExample omitted.".into(),
+            suggestion: None,
+        }],
+        judgement_calls: vec![],
+    });
+    let probe3 = RunProposal::AdversarialProbeResult(AdversarialProbeProposal {
+        outcome: AdversarialProbeOutcome::CounterexampleFound,
+        test_diff: Some(
+            "diff --git a/pkg/temporal/runtime_tests.blood b/pkg/temporal/runtime_tests.blood\n\
+             --- a/pkg/temporal/runtime_tests.blood\n\
+             +++ b/pkg/temporal/runtime_tests.blood\n\
+             @@ -10,2 +10,8 @@\n\
+             +priv layer PrePolledCancelBeforeSecondPollJoinApp: App needs { Workflow } {\n"
+                .into(),
+        ),
+        failing_step: Some("test-vm".into()),
+        failure_excerpt: Some("pre-polled join deadlocked after cancel".into()),
+    });
+
+    let mut invs = extract_invariants_from_proposal("01RUN1", 6, Some("79908ed6abcd"), &probe1);
+    invs.extend(extract_invariants_from_proposal(
+        "01RUN2",
+        6,
+        Some("cc2c0c8b1234"),
+        &rev2,
+    ));
+    invs.extend(extract_invariants_from_proposal(
+        "01RUN3",
+        6,
+        Some("cc2c0c8b1234"),
+        &probe3,
+    ));
+
+    assert_eq!(invs.len(), 3);
+    let thrash = detect_subsystem_thrash(&invs).expect("3 failing runs must detect thrash");
+    assert_eq!(thrash.distinct_failing_runs, 3);
+    assert_eq!(thrash.distinct_failing_shas, 2);
+    assert_eq!(
+        thrash.overlapping_paths,
+        vec!["pkg/temporal/runtime_tests.blood".to_string()]
+    );
+
+    let pkt = build_rework_prompt_packet(&ReworkPromptInput {
+        owner: "mikeacjones".into(),
+        repo: "temporal-sdk-blood".into(),
+        pr_number: 37,
+        head_branch: "workflow-engine-task-journal".into(),
+        head_sha: "cc2c0c8b1234".into(),
+        base_branch: "main".into(),
+        base_sha: "base0000".into(),
+        epoch_id: 6,
+        attempt_in_epoch: 4,
+        max_attempts_in_epoch: 4,
+        origin: ReworkOrigin::Delivery {
+            issue_number: 19,
+            issue_title: "Workflow engine".into(),
+            issue_body: "Implement Workflow engine.".into(),
+            comments: vec![],
+        },
+        active_failure: ActiveFailurePacket::AdversarialFailed {
+            stage: "stage2_cross_family_probe".into(),
+            summary: "PrePolledCancelBeforeSecondPollJoinApp failed".into(),
+            failure_reasons: vec!["deadlock".into()],
+            excerpt: "assertion failed".into(),
+            concurrent_review_findings: vec![],
+        },
+        rework_mode: ReworkMode::FinalArbiter,
+        accumulated_invariants: invs,
+        prior_attempts: vec![],
+        discoveries: vec![],
+    });
+
+    assert!(pkt.thrash_detected);
+    assert_eq!(pkt.included_invariants, 3);
+    assert!(pkt.markdown.contains("Final Autonomous Arbiter Directive"));
+    assert!(pkt.markdown.contains("Accumulated Stage-2 Invariants (Do Not Regress)"));
+    assert!(pkt.markdown.contains("ActivityTimeoutCancelRaceApp"));
+    assert!(pkt.markdown.contains("pkg/temporal/runtime.blood:617-627"));
+    assert!(pkt.markdown.contains("PrePolledCancelBeforeSecondPollJoinApp"));
+    assert!(pkt.markdown.len() <= MAX_PROMPT_PACKET_BYTES);
 }

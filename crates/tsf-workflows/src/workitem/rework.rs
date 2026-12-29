@@ -18,6 +18,7 @@ use tsf_policy::harness::{RoutingTier, preferred_cli_slot};
 use tsf_policy::implement::compute_issue_body_sha256;
 use tsf_policy::mcp::{AgentTaskRole, RunProposal};
 use tsf_policy::review::infer_coding_model_family;
+use tsf_policy::rework::ReworkMode;
 
 use crate::ORCHESTRATOR_TASK_QUEUE;
 use crate::activities::{
@@ -83,6 +84,7 @@ pub(crate) async fn run_rework_task(
             attempt_in_epoch: pending.attempt_in_epoch,
             max_attempts_in_epoch: pending.max_attempts_in_epoch,
             trigger: pending.trigger.clone(),
+            rework_mode: pending.rework_mode,
         },
     )
     .await?;
@@ -138,25 +140,84 @@ pub(crate) async fn run_rework_task(
         String::new()
     };
 
-    let system_prompt = format!(
-        "You are executing the Rework Task for {}/{} PR #{} (`{}` at `{}`, base `{}` at `{}`). \
-Read /run/context/workitem.md (strictly the active failure packet, <= 3 prior-attempt rollups, and project discoveries), \
+    let escalation_patch = ctx.patched(super::FIX_REWORK_ESCALATION_CONVERGENCE_PATCH);
+    let effective_mode = if !escalation_patch {
+        ReworkMode::Incremental
+    } else {
+        match pending.rework_mode {
+            ReworkMode::FinalArbiter => ReworkMode::FinalArbiter,
+            ReworkMode::ArchitecturalEscalation => ReworkMode::ArchitecturalEscalation,
+            ReworkMode::Incremental => {
+                if pending.max_attempts_in_epoch > 0
+                    && pending.attempt_in_epoch >= pending.max_attempts_in_epoch
+                {
+                    ReworkMode::FinalArbiter
+                } else if context.thrash_detected {
+                    ReworkMode::ArchitecturalEscalation
+                } else {
+                    ReworkMode::Incremental
+                }
+            }
+        }
+    };
+
+    let system_prompt = match effective_mode {
+        ReworkMode::Incremental => format!(
+            "You are executing the Rework Task for {}/{} PR #{} (`{}` at `{}`, base `{}` at `{}`). \
+Read /run/context/workitem.md (strictly the active failure packet, accumulated Stage-2 invariants, <= 3 prior-attempt rollups, and project discoveries), \
 read and apply the staged host engineering skills (`tdd`, `codebase-design`, `domain-modeling`, `diagnosing-bugs`, `pr`) as relevant to the rework, \
 and inspect failing check output via `get_check_log` when needed. {}{} \
 Verify your fix with fast targeted checks/tests inside the container and commit promptly — clean-room `tsf/check` automatically runs the full multi-profile verification matrix after push. \
 Never modify `.github/workflows/**` or empty `.tsf.toml` `[[checks]]`. \
 Finish by calling `submit_proposal(CodeChange)` (including `review_replies` for addressed review threads) \
 or `submit_proposal(NeedsClarification)` if requirements or merge conflicts are genuinely ambiguous.",
-        input.owner,
-        input.repo,
-        context.pr_number,
-        context.head_branch,
-        context.head_sha,
-        context.base_branch,
-        context.base_sha,
-        commit_rule,
-        base_ref_note
-    );
+            input.owner,
+            input.repo,
+            context.pr_number,
+            context.head_branch,
+            context.head_sha,
+            context.base_branch,
+            context.base_sha,
+            commit_rule,
+            base_ref_note
+        ),
+        ReworkMode::ArchitecturalEscalation => format!(
+            "You are executing an ESCALATED Architectural Redesign Rework Task (`rework_escalation`) for {}/{} PR #{} (`{}` at `{}`, base `{}` at `{}`). \
+Prior incremental patches failed to converge and caused whack-a-mole regressions under cold Stage-2 verification. \
+Read /run/context/workitem.md carefully — especially BOTH the Active Failure Packet AND every item in `Accumulated Stage-2 Invariants (Do Not Regress)` — as ONE unified specification. \
+Do NOT bolt on another special-case flag or narrow heuristic; step back, identify the underlying state-machine/data-model flaw, and refactor that subsystem cleanly from first principles so ALL accumulated invariants hold simultaneously by construction. \
+Apply the staged host engineering skills (`diagnosing-bugs`, `codebase-design`, `tdd`, `domain-modeling`). {}{} \
+Verify every accumulated counterexample and targeted check inside the container before committing. \
+Finish by calling `submit_proposal(CodeChange)` (or `submit_proposal(NeedsClarification)` ONLY if the ticket specification itself contains an unresolvable human product contradiction).",
+            input.owner,
+            input.repo,
+            context.pr_number,
+            context.head_branch,
+            context.head_sha,
+            context.base_branch,
+            context.base_sha,
+            commit_rule,
+            base_ref_note
+        ),
+        ReworkMode::FinalArbiter => format!(
+            "You are executing the FINAL AUTONOMOUS ARBITER Rework Task (`rework_escalation`) for {}/{} PR #{} (`{}` at `{}`, base `{}` at `{}`). \
+This is the final frontier escalation pass before `PolicyStop:ReworkCapReached`. \
+Read /run/context/workitem.md carefully — treat the Active Failure Packet AND every item in `Accumulated Stage-2 Invariants (Do Not Regress)` as one joint formal specification. \
+Replace brittle ad-hoc patches or competing flags with a provably minimal, clean state model/invariant so ALL edge cases (replay, cancellation, timeouts, multi-future ordering) hold simultaneously without regression. \
+Apply the staged host engineering skills (`diagnosing-bugs`, `codebase-design`, `tdd`, `domain-modeling`). {}{} \
+Run targeted verification covering every accumulated counterexample inside the container before committing. \
+Finish by calling `submit_proposal(CodeChange)` (or `submit_proposal(NeedsClarification)` ONLY if the originating spec itself requires an unresolvable human product decision).",
+            input.owner,
+            input.repo,
+            context.pr_number,
+            context.head_branch,
+            context.head_sha,
+            context.base_branch,
+            context.base_sha,
+            commit_rule,
+            base_ref_note
+        ),
+    };
     let user_prompt = format!(
         "Rework PR #{}: {}\n\nActive failure packet staged at /run/context/workitem.md and inline below:\n\n{}",
         context.pr_number, context.pr_title, context.prompt_packet_md
@@ -182,7 +243,11 @@ or `submit_proposal(NeedsClarification)` if requirements or merge conflicts are 
         ));
     }
 
-    let tier = RoutingTier::Standard;
+    let tier = if effective_mode.is_escalated() {
+        RoutingTier::Heavy
+    } else {
+        RoutingTier::Standard
+    };
     let agent_task = RunAgentTaskInput {
         owner: input.owner.clone(),
         repo: input.repo.clone(),
@@ -500,6 +565,7 @@ mod tests {
             attempt_in_epoch: 1,
             max_attempts_in_epoch: 3,
             allow_force_with_lease_rebase: allow_flag,
+            rework_mode: ReworkMode::Incremental,
         }
     }
 
@@ -600,5 +666,110 @@ mod tests {
             true,
             AutonomyMode::AutonomousSquash
         ));
+    }
+
+    #[test]
+    fn autonomous_squash_escalation_ladder_grants_fourth_final_arbiter_slot_before_cap() {
+        let mut wf = WorkItemWorkflow {
+            last_pr_number: Some(37),
+            last_issue_number: Some(19),
+            autonomy_mode: Some(AutonomyMode::AutonomousSquash),
+            ..Default::default()
+        };
+        let mk_trigger = || ReworkTriggerSpec::AdversarialFailed {
+            stage: "stage2_cross_family_probe".into(),
+            summary: "counterexample".into(),
+            failure_reasons: vec!["deadlock".into()],
+            excerpt: "failed".into(),
+            concurrent_review_findings: vec![],
+        };
+
+        // Attempt 1/4: Incremental
+        wf.try_wake_automated_rework_with_escalation(
+            FaultCode::AdversarialFailed,
+            mk_trigger(),
+            false,
+            true,
+        );
+        let p1 = wf.pending_rework.take().expect("attempt 1");
+        assert_eq!(p1.attempt_in_epoch, 1);
+        assert_eq!(p1.max_attempts_in_epoch, 4);
+        assert_eq!(p1.rework_mode, ReworkMode::Incremental);
+
+        // Attempt 2/4: Incremental (upgraded dynamically to ArchitecturalEscalation on thrash_detected)
+        wf.try_wake_automated_rework_with_escalation(
+            FaultCode::AdversarialFailed,
+            mk_trigger(),
+            false,
+            true,
+        );
+        let p2 = wf.pending_rework.take().expect("attempt 2");
+        assert_eq!(p2.attempt_in_epoch, 2);
+        assert_eq!(p2.rework_mode, ReworkMode::Incremental);
+
+        // Attempt 3/4: ArchitecturalEscalation (RoutingTier::Heavy -> rework_escalation)
+        wf.try_wake_automated_rework_with_escalation(
+            FaultCode::AdversarialFailed,
+            mk_trigger(),
+            false,
+            true,
+        );
+        let p3 = wf.pending_rework.take().expect("attempt 3");
+        assert_eq!(p3.attempt_in_epoch, 3);
+        assert_eq!(p3.rework_mode, ReworkMode::ArchitecturalEscalation);
+
+        // Attempt 4/4: FinalArbiter (RoutingTier::Heavy -> rework_escalation)
+        wf.try_wake_automated_rework_with_escalation(
+            FaultCode::AdversarialFailed,
+            mk_trigger(),
+            false,
+            true,
+        );
+        let p4 = wf.pending_rework.take().expect("attempt 4");
+        assert_eq!(p4.attempt_in_epoch, 4);
+        assert_eq!(p4.rework_mode, ReworkMode::FinalArbiter);
+        assert!(!wf.halted);
+
+        // Attempt 5: halts with PolicyStop:ReworkCapReached (4/4)
+        wf.try_wake_automated_rework_with_escalation(
+            FaultCode::AdversarialFailed,
+            mk_trigger(),
+            false,
+            true,
+        );
+        assert!(wf.halted);
+        assert!(wf.pending_rework.is_none());
+        assert_eq!(wf.last_fault_code, Some(FaultCode::ReworkCapReached));
+
+        // HumanMerge preserves 3-attempt cap and promotes attempt 3/3 to FinalArbiter.
+        let mut hm = WorkItemWorkflow {
+            last_pr_number: Some(40),
+            last_issue_number: Some(20),
+            autonomy_mode: Some(AutonomyMode::HumanMerge),
+            ..Default::default()
+        };
+        for expected_mode in [
+            ReworkMode::Incremental,
+            ReworkMode::Incremental,
+            ReworkMode::FinalArbiter,
+        ] {
+            hm.try_wake_automated_rework_with_escalation(
+                FaultCode::AdversarialFailed,
+                mk_trigger(),
+                false,
+                true,
+            );
+            let p = hm.pending_rework.take().expect("hm attempt");
+            assert_eq!(p.max_attempts_in_epoch, 3);
+            assert_eq!(p.rework_mode, expected_mode);
+        }
+        hm.try_wake_automated_rework_with_escalation(
+            FaultCode::AdversarialFailed,
+            mk_trigger(),
+            false,
+            true,
+        );
+        assert!(hm.halted);
+        assert_eq!(hm.last_fault_code, Some(FaultCode::ReworkCapReached));
     }
 }

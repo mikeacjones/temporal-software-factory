@@ -1735,6 +1735,10 @@ impl RunWorkflow {
                                             && req.tier == RoutingTier::DecisionProposer
                                         {
                                             "decision_proposer".to_string()
+                                        } else if req.role == AgentTaskRole::Rework
+                                            && req.tier == RoutingTier::Heavy
+                                        {
+                                            "rework_escalation".to_string()
                                         } else {
                                             req.role.as_str().to_string()
                                         },

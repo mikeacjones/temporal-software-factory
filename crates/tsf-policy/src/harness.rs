@@ -241,6 +241,7 @@ pub const VALID_STAGE_MODEL_KEYS: &[&str] = &[
     "default",
     "implement",
     "rework",
+    "rework_escalation",
     "automated_review",
     "judgement_call_arbiter",
     "simplify",
@@ -488,6 +489,8 @@ impl StageModelsConfig {
             lookup_keys.push(canon);
             if matches!(canon, "decision_proposer" | "decision_challenger") {
                 lookup_keys.push("decision_arbiter");
+            } else if canon == "rework_escalation" {
+                lookup_keys.push("rework");
             }
         }
 

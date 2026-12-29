@@ -536,6 +536,8 @@ impl ScriptedReviewWorkflowActivities {
             broker_context: Default::default(),
             contract_sha256: None,
             verification_contract: None,
+            thrash_detected: false,
+            included_invariants: 0,
         })
     }
 

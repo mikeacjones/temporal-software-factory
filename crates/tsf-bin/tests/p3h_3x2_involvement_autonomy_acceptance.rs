@@ -1512,6 +1512,8 @@ impl ReworkContextFetcher for P3hDeliveryExecutor {
                 broker_context: BrokerContextSnapshot::default(),
                 contract_sha256: Some(contract_sha),
                 verification_contract: Some(contract),
+                thrash_detected: false,
+                included_invariants: 0,
             })
         })
     }

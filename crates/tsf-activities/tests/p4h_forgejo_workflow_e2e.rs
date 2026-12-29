@@ -1659,6 +1659,7 @@ role = "primary"
                         exit_code: Some(1),
                         excerpt: "assert failed".into(),
                     },
+                    rework_mode: Default::default(),
                 })
                 .await
                 .expect("LiveReworkContextFetcher on live Forgejo 11 PR + ticket");

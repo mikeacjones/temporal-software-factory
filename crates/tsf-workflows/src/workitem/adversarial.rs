@@ -919,6 +919,7 @@ pub(crate) async fn run_adversarial_stage1_task(
         )
         .await?;
 
+        let escalation_enabled = ctx.patched(super::FIX_REWORK_ESCALATION_CONVERGENCE_PATCH);
         ctx.state_mut(|s| {
             s.consecutive_runner_faults = 0;
             s.last_adversarial_conclusion = Some(CheckRunConclusion::Failure);
@@ -933,7 +934,7 @@ pub(crate) async fn run_adversarial_stage1_task(
                 WorkItemKind::Delivery | WorkItemKind::Planning => {
                     s.phase_label = "adversarial_failed".into();
                     if input.enable_rework_execution {
-                        s.try_wake_automated_rework(
+                        s.try_wake_automated_rework_with_escalation(
                             FaultCode::AdversarialFailed,
                             ReworkTriggerSpec::AdversarialFailed {
                                 stage: "stage1_zero_token".into(),
@@ -943,6 +944,7 @@ pub(crate) async fn run_adversarial_stage1_task(
                                 concurrent_review_findings: Vec::new(),
                             },
                             false,
+                            escalation_enabled,
                         );
                     }
                 }
@@ -1595,6 +1597,8 @@ pub(crate) async fn finish_adversarial_stage2_run(
                 )
                 .await?;
 
+                let escalation_enabled =
+                    ctx.patched(super::FIX_REWORK_ESCALATION_CONVERGENCE_PATCH);
                 ctx.state_mut(|s| {
                     s.consecutive_runner_faults = 0;
                     s.last_adversarial_conclusion = Some(CheckRunConclusion::Failure);
@@ -1608,7 +1612,7 @@ pub(crate) async fn finish_adversarial_stage2_run(
                         WorkItemKind::Delivery | WorkItemKind::Planning => {
                             s.phase_label = "adversarial_failed".into();
                             if input.enable_rework_execution {
-                                s.try_wake_automated_rework(
+                                s.try_wake_automated_rework_with_escalation(
                                     FaultCode::AdversarialFailed,
                                     ReworkTriggerSpec::AdversarialFailed {
                                         stage: "stage2_cross_family_probe".into(),
@@ -1618,6 +1622,7 @@ pub(crate) async fn finish_adversarial_stage2_run(
                                         concurrent_review_findings: Vec::new(),
                                     },
                                     false,
+                                    escalation_enabled,
                                 );
                             }
                         }

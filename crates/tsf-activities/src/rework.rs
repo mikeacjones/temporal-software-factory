@@ -24,9 +24,12 @@ use tsf_policy::identity::{GitHostId, PullRequestRef, RepositoryRef, TicketRef, 
 use tsf_policy::implement::{
     MAX_DISCOVERIES_COUNT, PromptCommentInput, PromptDiscoveryInput, is_bot_status_comment,
 };
+use tsf_policy::mcp::RunProposal;
 use tsf_policy::rework::{
-    ActiveFailurePacket, CoalescedReviewComment, MAX_PRIOR_ATTEMPT_ROLLUPS, PriorAttemptRollup,
-    ReworkOrigin, ReworkPromptInput, build_rework_prompt_packet,
+    AccumulatedInvariantEntry, ActiveFailurePacket, CoalescedReviewComment,
+    MAX_ACCUMULATED_INVARIANTS, MAX_PRIOR_ATTEMPT_ROLLUPS, PriorAttemptRollup, ReworkMode,
+    ReworkOrigin, ReworkPromptInput, build_rework_prompt_packet, detect_subsystem_thrash,
+    extract_invariants_from_proposal,
 };
 use tsf_policy::workitem::WorkItemKind;
 use tsf_workflows::activities::{
@@ -304,9 +307,10 @@ impl ReworkContextFetcher for LiveReworkContextFetcher {
                 resolve_live_base_sha(&mirror_dir, &base_branch, &pr_base_sha, &base_sha);
 
             // 2. Load `<= 8 KiB` active `<project>/discoveries`, `<= 3` prior-attempt rollups,
+            //    accumulated Stage-2 invariants from persisted `proposal.json` artifacts (ADR-0027),
             //    and hydrate `check.log.zst` for `HostMcpBroker::get_check_log`.
             let now_ms = current_unix_ms();
-            let (discoveries, prior_attempts, mut check_logs) = {
+            let (discoveries, prior_attempts, accumulated_invariants, mut check_logs) = {
                 let guard = self.ledger.lock().expect("poisoned RunsLedger mutex");
                 let disc_rows = guard
                     .list_active_discoveries(&input.project_id, now_ms, MAX_DISCOVERIES_COUNT)
@@ -334,28 +338,65 @@ impl ReworkContextFetcher for LiveReworkContextFetcher {
                     .list_runs(&RunListFilter {
                         project_id: Some(input.project_id.clone()),
                         workitem_id: Some(input.workitem_id.clone()),
-                        limit: Some(12),
+                        limit: Some(40),
                         ..Default::default()
                     })
                     .unwrap_or_default();
 
                 let mut rollups = Vec::new();
+                let mut invariants: Vec<AccumulatedInvariantEntry> = Vec::new();
+                let mut seen_invariant_keys: BTreeSet<(String, String)> = BTreeSet::new();
                 let mut logs = BTreeMap::new();
                 for r in &recent_runs {
+                    let epoch_u32 = u32::try_from(r.epoch_id.max(1)).unwrap_or(1);
+                    let mut extracted_summary: Option<String> = None;
+
+                    if matches!(
+                        r.task.as_str(),
+                        "adversarial_verify" | "automated_review"
+                    ) && let Some(prop) = read_run_proposal_json(&self.state_dir, &r.run_ulid)
+                    {
+                        let entries = extract_invariants_from_proposal(
+                            &r.run_ulid,
+                            epoch_u32,
+                            r.head_sha.as_deref(),
+                            &prop,
+                        );
+                        if let Some(first) = entries.first() {
+                            extracted_summary =
+                                Some(format!("{}: {}", first.title, first.invariant));
+                        }
+                        for entry in entries {
+                            if invariants.len() >= MAX_ACCUMULATED_INVARIANTS {
+                                break;
+                            }
+                            let dedup_key = (
+                                entry.source.clone(),
+                                entry.title.to_ascii_lowercase(),
+                            );
+                            if seen_invariant_keys.insert(dedup_key) {
+                                invariants.push(entry);
+                            }
+                        }
+                    }
+
                     if rollups.len() < MAX_PRIOR_ATTEMPT_ROLLUPS {
-                        rollups.push(PriorAttemptRollup {
-                            run_ulid: r.run_ulid.clone(),
-                            task: r.task.clone(),
-                            epoch_id: u32::try_from(r.epoch_id.max(1)).unwrap_or(1),
-                            fault_code: r.fault_code.clone(),
-                            head_sha: r.head_sha.clone(),
-                            summary: format!(
+                        let summary = extracted_summary.unwrap_or_else(|| {
+                            format!(
                                 "task={} epoch={} fault={} head={}",
                                 r.task,
                                 r.epoch_id,
                                 r.fault_code.as_deref().unwrap_or("none"),
                                 r.head_sha.as_deref().unwrap_or("none")
-                            ),
+                            )
+                        });
+                        rollups.push(PriorAttemptRollup {
+                            run_ulid: r.run_ulid.clone(),
+                            task: r.task.clone(),
+                            epoch_id: epoch_u32,
+                            fault_code: r.fault_code.clone(),
+                            head_sha: r.head_sha.clone(),
+                            summary,
                         });
                     }
                     if r.task == "check"
@@ -367,7 +408,7 @@ impl ReworkContextFetcher for LiveReworkContextFetcher {
                         logs.insert(format!("check-{short}"), decoded);
                     }
                 }
-                (discoveries, rollups, logs)
+                (discoveries, rollups, invariants, logs)
             };
 
             // 3. Build STRICTLY the single active failure packet + active PR thread items.
@@ -660,6 +701,22 @@ impl ReworkContextFetcher for LiveReworkContextFetcher {
                 active_failure,
                 ActiveFailurePacket::BaseMergeConflict { .. }
             );
+            let thrash_detected = detect_subsystem_thrash(&accumulated_invariants).is_some();
+            let effective_rework_mode = match input.rework_mode {
+                ReworkMode::FinalArbiter => ReworkMode::FinalArbiter,
+                ReworkMode::ArchitecturalEscalation => ReworkMode::ArchitecturalEscalation,
+                ReworkMode::Incremental => {
+                    if input.max_attempts_in_epoch > 0
+                        && input.attempt_in_epoch >= input.max_attempts_in_epoch
+                    {
+                        ReworkMode::FinalArbiter
+                    } else if thrash_detected {
+                        ReworkMode::ArchitecturalEscalation
+                    } else {
+                        ReworkMode::Incremental
+                    }
+                }
+            };
             let mut packet = build_rework_prompt_packet(&ReworkPromptInput {
                 owner: input.owner.clone(),
                 repo: input.repo.clone(),
@@ -673,6 +730,8 @@ impl ReworkContextFetcher for LiveReworkContextFetcher {
                 max_attempts_in_epoch: input.max_attempts_in_epoch,
                 origin,
                 active_failure,
+                rework_mode: effective_rework_mode,
+                accumulated_invariants,
                 prior_attempts,
                 discoveries,
             });
@@ -724,9 +783,17 @@ impl ReworkContextFetcher for LiveReworkContextFetcher {
                 },
                 contract_sha256: packet.contract_sha256,
                 verification_contract: packet.verification_contract,
+                thrash_detected: packet.thrash_detected,
+                included_invariants: packet.included_invariants,
             })
         })
     }
+}
+
+fn read_run_proposal_json(state_dir: &Path, run_ulid: &str) -> Option<RunProposal> {
+    let path = state_dir.join("runs").join(run_ulid).join("proposal.json");
+    let raw = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str::<RunProposal>(&raw).ok()
 }
 
 fn read_check_log_zst(state_dir: &Path, run_ulid: &str) -> Option<String> {
@@ -1022,5 +1089,32 @@ mod tests {
             resolve_live_base_sha(&git_dir, "main", &actual_main_tip, &stale_pr_base_sha),
             actual_main_tip
         );
+    }
+
+    #[test]
+    fn read_run_proposal_json_extracts_stage2_invariants_from_disk() {
+        let tmp = TempDir::new().unwrap();
+        let run_dir = tmp.path().join("runs").join("01MB0TEST1");
+        fs::create_dir_all(&run_dir).unwrap();
+        fs::write(
+            run_dir.join("proposal.json"),
+            r#"{
+              "kind": "adversarial_probe_result",
+              "outcome": "counterexample_found",
+              "test_diff": "diff --git a/pkg/temporal/runtime_tests.blood b/pkg/temporal/runtime_tests.blood\n+++ b/pkg/temporal/runtime_tests.blood\n+priv layer CancelJoinProbeApp: App needs { Workflow } {\n",
+              "failing_step": "test-vm",
+              "failure_excerpt": "deadlock on pre-polled cancel join"
+            }"#,
+        )
+        .unwrap();
+
+        let prop = read_run_proposal_json(tmp.path(), "01MB0TEST1")
+            .expect("must parse persisted Stage-2 proposal.json");
+        let entries = extract_invariants_from_proposal("01MB0TEST1", 6, Some("cc2c0c8b"), &prop);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].source, "adversarial_probe");
+        assert!(entries[0].title.contains("CancelJoinProbeApp"));
+        assert!(entries[0].invariant.contains("deadlock on pre-polled cancel join"));
+        assert_eq!(entries[0].paths, vec!["pkg/temporal/runtime_tests.blood".to_string()]);
     }
 }

@@ -430,6 +430,8 @@ impl ScriptedStage2Activities {
             broker_context: Default::default(),
             contract_sha256: contract_sha,
             verification_contract: contract,
+            thrash_detected: false,
+            included_invariants: 0,
         })
     }
 

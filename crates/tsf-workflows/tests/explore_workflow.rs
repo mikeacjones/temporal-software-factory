@@ -349,6 +349,8 @@ impl ScriptedExploreActivities {
             broker_context: BrokerContextSnapshot::default(),
             contract_sha256: resolved.as_ref().map(|c| c.contract_sha256.clone()),
             verification_contract: resolved.map(|c| c.contract),
+            thrash_detected: false,
+            included_invariants: 0,
         })
     }
 
