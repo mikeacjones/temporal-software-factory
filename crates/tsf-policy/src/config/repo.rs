@@ -51,6 +51,10 @@ pub struct RepoConfig {
     /// Opt-in policy governing autonomous `.github/workflows/**` edits (ADR-0023, Fix #64).
     #[serde(default)]
     pub ci_automation: CiAutomationConfig,
+    /// Declarative project constitution governing license protection, SPDX dependency allowlists,
+    /// attribution notices, and CI-vs-`tsf.toml` parity (ADR-0024, Fix #65).
+    #[serde(default)]
+    pub governance: GovernanceConfig,
 }
 
 /// Opt-in policy for autonomous `.github/workflows/**` edits (ADR-0023, Fix #64).
@@ -83,6 +87,107 @@ impl CiAutomationConfig {
         } else {
             self.allowed_workflow_globs.clone()
         }
+    }
+}
+
+/// Declarative project constitution governing license protection, SPDX dependency allowlists,
+/// third-party attribution notices, and local-vs-CI check parity (ADR-0024, Fix #65).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GovernanceConfig {
+    /// Expected repository license SPDX identifier (e.g., `"AGPL-3.0-or-later"`, `"MIT"`).
+    /// Setting this protects repository license files (`LICENSE*`, `COPYING`) as immutable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_license: Option<String>,
+    /// Explicit repository-relative license file paths/globs protected from agent edits.
+    /// Defaults to `["LICENSE", "LICENSE.md", "LICENSE.txt", "COPYING"]` whenever
+    /// `project_license` is set and this list is empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub protected_license_files: Vec<String>,
+    /// Allowlisted SPDX license identifiers permitted for third-party dependencies
+    /// (e.g., `["MIT", "Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "ISC", "Zlib"]`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_dependency_licenses: Vec<String>,
+    /// Explicit package names exempted by the human operator from SPDX / notice checks.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_dependency_exceptions: Vec<String>,
+    /// Repository-relative path to the third-party attribution notices file
+    /// (e.g., `"THIRD_PARTY_NOTICES.md"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notices_file: Option<String>,
+    /// Dependency lockfiles/manifests monitored when `notices_file` is configured.
+    /// Defaults to common lockfiles (`Package.resolved`, `Cargo.lock`, `package.lock`,
+    /// `build.zig.zon`, `package-lock.json`, `pnpm-lock.yaml`) when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dependency_manifest_globs: Vec<String>,
+    /// When `true`, `tsf/check` verifies every non-exempt non-simulator `[[checks]]` command is
+    /// represented in `ci_parity_workflow_path` (default `.github/workflows/ci.yml`).
+    #[serde(default)]
+    pub enforce_ci_parity: bool,
+    /// Workflow file path checked when `enforce_ci_parity = true`
+    /// (defaults to `".github/workflows/ci.yml"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ci_parity_workflow_path: Option<String>,
+    /// Check step names explicitly exempted from CI parity (e.g., host-only or simulator steps).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ci_parity_exempt_checks: Vec<String>,
+}
+
+impl GovernanceConfig {
+    /// Return `true` when at least one governance rule is configured.
+    pub fn is_active(&self) -> bool {
+        self.project_license.is_some()
+            || !self.protected_license_files.is_empty()
+            || !self.allowed_dependency_licenses.is_empty()
+            || self.notices_file.is_some()
+            || self.enforce_ci_parity
+    }
+
+    /// Protected license file paths/globs that agents may never modify or delete.
+    pub fn effective_protected_license_files(&self) -> Vec<String> {
+        if !self.protected_license_files.is_empty() {
+            return self.protected_license_files.clone();
+        }
+        if self.project_license.is_some() {
+            vec![
+                "LICENSE".into(),
+                "LICENSE.md".into(),
+                "LICENSE.txt".into(),
+                "COPYING".into(),
+            ]
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Lockfile/manifest globs monitored for newly added dependencies.
+    pub fn effective_dependency_manifest_globs(&self) -> Vec<String> {
+        if !self.dependency_manifest_globs.is_empty() {
+            return self.dependency_manifest_globs.clone();
+        }
+        vec![
+            "Package.resolved".into(),
+            "**/Package.resolved".into(),
+            "Cargo.lock".into(),
+            "**/Cargo.lock".into(),
+            "package.lock".into(),
+            "**/package.lock".into(),
+            "build.zig.zon".into(),
+            "**/build.zig.zon".into(),
+            "package-lock.json".into(),
+            "**/package-lock.json".into(),
+            "pnpm-lock.yaml".into(),
+            "**/pnpm-lock.yaml".into(),
+        ]
+    }
+
+    /// Workflow path audited when `enforce_ci_parity = true`.
+    pub fn effective_ci_parity_workflow_path(&self) -> &str {
+        self.ci_parity_workflow_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(".github/workflows/ci.yml")
     }
 }
 

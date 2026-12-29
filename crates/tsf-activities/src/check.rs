@@ -1410,6 +1410,176 @@ impl RunnerCheckRunExecutor {
             }
         }
 
+        // 3f. Base-anchored `[governance]` Project Constitution Brake (ADR-0024, Fix #65):
+        //     Enforces immutable project license files, lockfile -> notices-file attribution,
+        //     SPDX dependency license allowlists, and local-vs-CI parity strictly on the host
+        //     before spawning any Runner container.
+        if !input.is_base_check
+            && public_release_ctx.is_none()
+            && let Some(ref base_sha) = input.base_sha
+            && let Some(ref base_cfg) = base_repo_cfg
+            && base_cfg.governance.is_active()
+        {
+            let gov = &base_cfg.governance;
+            let changed_paths_res = mirrors
+                .repo_mirror_path_for_host(&repo_git_host, &input.owner, &input.repo)
+                .map_err(|e| format!("failed to locate bare mirror: {e}"))
+                .and_then(|mirror_dir| {
+                    list_mirror_changed_paths(&mirror_dir, base_sha, &input.head_sha)
+                });
+            let gov_failure: Option<(bool, String)> = match changed_paths_res {
+                Err(diff_err) => Some((
+                    false,
+                    format!(
+                        "Governance audit failed to compute changed paths ({base_sha}..{}): {diff_err}",
+                        input.head_sha
+                    ),
+                )),
+                Ok(changed_paths) => {
+                    let mut modified_manifests = Vec::new();
+                    for path in &changed_paths {
+                        if tsf_policy::governance::is_monitored_dependency_manifest(path, gov) {
+                            let base_content = mirrors
+                                .read_blob_for_host(
+                                    &repo_git_host,
+                                    &input.owner,
+                                    &input.repo,
+                                    base_sha,
+                                    path,
+                                )
+                                .ok()
+                                .flatten()
+                                .and_then(|b| String::from_utf8(b).ok());
+                            let head_content = mirrors
+                                .read_blob_for_host(
+                                    &repo_git_host,
+                                    &input.owner,
+                                    &input.repo,
+                                    &input.head_sha,
+                                    path,
+                                )
+                                .ok()
+                                .flatten()
+                                .and_then(|b| String::from_utf8(b).ok());
+                            modified_manifests.push(tsf_policy::governance::GovernanceFileDiff {
+                                path: path.clone(),
+                                base_content,
+                                head_content,
+                            });
+                        }
+                    }
+                    let notices_file_content = gov
+                        .notices_file
+                        .as_deref()
+                        .map(|p| p.trim().trim_start_matches("./"))
+                        .filter(|p| !p.is_empty())
+                        .and_then(|notices_path| {
+                            mirrors
+                                .read_blob_for_host(
+                                    &repo_git_host,
+                                    &input.owner,
+                                    &input.repo,
+                                    &input.head_sha,
+                                    notices_path,
+                                )
+                                .ok()
+                                .flatten()
+                                .and_then(|b| String::from_utf8(b).ok())
+                        });
+                    let ci_workflow_content = if gov.enforce_ci_parity {
+                        let wf_path = gov.effective_ci_parity_workflow_path();
+                        mirrors
+                            .read_blob_for_host(
+                                &repo_git_host,
+                                &input.owner,
+                                &input.repo,
+                                &input.head_sha,
+                                wf_path,
+                            )
+                            .ok()
+                            .flatten()
+                            .and_then(|b| String::from_utf8(b).ok())
+                    } else {
+                        None
+                    };
+                    let audit = tsf_policy::governance::evaluate_governance_audit(
+                        &tsf_policy::governance::GovernanceAuditInput {
+                            changed_paths,
+                            modified_manifests,
+                            notices_file_content,
+                            checks: effective_checks.clone(),
+                            ci_workflow_content,
+                        },
+                        gov,
+                    );
+                    if audit.is_ok() {
+                        None
+                    } else {
+                        let is_forbidden = !audit.forbidden_path_errors.is_empty();
+                        Some((is_forbidden, audit.all_errors().join("\n")))
+                    }
+                }
+            };
+
+            if let Some((is_forbidden, gov_err)) = gov_failure {
+                let finished_at_ms = current_unix_ms();
+                let fault_code = if is_forbidden {
+                    FaultCode::ForbiddenPath
+                } else {
+                    FaultCode::CheckFailed
+                };
+                let formatted =
+                    prepend_greppable_error_summary("governance", Some(1), 0, 1, &gov_err);
+                let manifest = RunArchiveManifest {
+                    run_id: input.run_id.to_string(),
+                    workitem_id: input.workitem_id.clone(),
+                    project_id: input.project_id.clone(),
+                    task: "check".into(),
+                    head_sha: Some(input.head_sha.clone()),
+                    base_sha: input.base_sha.clone(),
+                    passed: false,
+                    fault_code: Some(fault_code.as_str().into()),
+                    duration_ms: finished_at_ms.saturating_sub(started_at_ms) as u64,
+                    started_at_ms,
+                    finished_at_ms,
+                };
+                let archive_path = self.archive_and_record_check_run(
+                    &input,
+                    formatted.as_bytes(),
+                    &manifest,
+                    Some(&formatted),
+                );
+                return Ok(ExecuteCheckRunOutput {
+                    run_id: input.run_id,
+                    passed: false,
+                    check_config_sha,
+                    flaky_reruns_allowed: effective_flaky_reruns,
+                    failing_step: Some("governance".into()),
+                    exit_code: Some(1),
+                    raw_excerpt: truncate_head_preserving_summary(&formatted, MAX_EXCERPT_BYTES),
+                    preflight_failure: None,
+                    runner_failure: None,
+                    disk_floor_refused: None,
+                    duration_ms: finished_at_ms.saturating_sub(started_at_ms) as u64,
+                    step_results: Vec::new(),
+                    archive_path,
+                    started_at_ms,
+                    finished_at_ms,
+                    adversarial_enabled,
+                    force_human_merge,
+                    policy_floor_relaxations,
+                    forbidden_path_failure: is_forbidden.then_some(gov_err),
+                    climb_measurement: None,
+                    executed_tests: None,
+                    perf_guard_results: Vec::new(),
+                    perf_evidence: None,
+                    verified_companions: Vec::new(),
+                    check_group_name: None,
+                    failure_artifact_paths: Vec::new(),
+                });
+            }
+        }
+
         // 4. Stream bare-mirror checkout tar archive (zero host git worktree, zero VirtioFS).
         let checkout_req = CheckoutStreamRequest {
             owner: input.owner.clone(),

@@ -19,6 +19,7 @@ pub mod explore;
 pub mod external_ci;
 pub mod fault;
 pub mod feature;
+pub mod governance;
 pub mod harness;
 pub mod id;
 pub mod identity;

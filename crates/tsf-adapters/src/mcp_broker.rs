@@ -1348,14 +1348,20 @@ impl HostMcpBroker {
             let st = self.inner.state.lock().expect("poisoned broker state");
             st.staged_artifacts.keys().cloned().collect()
         };
-        let ci_automation_cfg: Option<CiAutomationConfig> = self
-            .inner
-            .base_repo_policy
-            .lock()
-            .expect("poisoned base repo policy lock")
-            .0
-            .as_ref()
-            .map(|c| c.ci_automation.clone());
+        let (ci_automation_cfg, governance_cfg): (
+            Option<CiAutomationConfig>,
+            Option<tsf_policy::config::GovernanceConfig>,
+        ) = {
+            let guard = self
+                .inner
+                .base_repo_policy
+                .lock()
+                .expect("poisoned base repo policy lock");
+            (
+                guard.0.as_ref().map(|c| c.ci_automation.clone()),
+                guard.0.as_ref().map(|c| c.governance.clone()),
+            )
+        };
         let contract_must_touch_globs: Vec<String> = self
             .inner
             .verification_contract
@@ -1484,6 +1490,14 @@ impl HostMcpBroker {
                             }
                         }
                     }
+                }
+                if let Some(ref gov_cfg) = governance_cfg
+                    && let Err(lic_errs) = tsf_policy::governance::validate_protected_license_paths(
+                        &git_state.changed_paths,
+                        gov_cfg,
+                    )
+                {
+                    git_errors.extend(lic_errs);
                 }
                 let allowed_globs = self
                     .inner

@@ -1641,6 +1641,14 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                                     .map(|vc| vc.must_touch_globs.clone())
                                     .unwrap_or_default(),
                             });
+                        let mut primary_immutable_globs = immutable_globs.clone();
+                        if let Some(ref cfg) = primary_repo_cfg {
+                            for pat in cfg.governance.effective_protected_license_files() {
+                                if !primary_immutable_globs.iter().any(|g| g == &pat) {
+                                    primary_immutable_globs.push(pat);
+                                }
+                            }
+                        }
                         targets.push(WorkingPublishTarget {
                             is_primary: true,
                             git_host: bindings.primary_git_host.clone(),
@@ -1650,7 +1658,7 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                             base_sha: base_sha.clone(),
                             expected_remote_tip: expected_remote_tip.clone(),
                             bundle_path: resolved_bundle,
-                            immutable_globs: immutable_globs.clone(),
+                            immutable_globs: primary_immutable_globs,
                             require_pr_screenshots_on_globs: primary_screen_globs,
                             ci_workflow_policy: primary_ci_policy,
                             touches_workflows: false,

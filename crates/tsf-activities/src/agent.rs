@@ -1952,6 +1952,37 @@ impl RunnerAgentRunExecutor {
             ));
         }
 
+        if let Some(gov_cfg) = base_repo_cfg.map(|c| &c.governance).filter(|g| g.is_active()) {
+            let mut gov_lines = vec![
+                "\n\n## Project Constitution (`[governance]`, ADR-0024)".to_string(),
+                "This repository declares human-owned governance invariants enforced deterministically by `tsf/check`:".to_string(),
+            ];
+            if let Some(lic) = gov_cfg.project_license.as_deref() {
+                gov_lines.push(format!(
+                    "- **Project license**: `{lic}` (protected files `{}` are immutable; never modify or delete them).",
+                    gov_cfg.effective_protected_license_files().join(", ")
+                ));
+            }
+            if !gov_cfg.allowed_dependency_licenses.is_empty() {
+                gov_lines.push(format!(
+                    "- **Allowed third-party SPDX dependency licenses**: `{}` (do NOT introduce dependencies outside this allowlist).",
+                    gov_cfg.allowed_dependency_licenses.join(", ")
+                ));
+            }
+            if let Some(notices) = gov_cfg.notices_file.as_deref() {
+                gov_lines.push(format!(
+                    "- **Third-party attribution file**: `{notices}` — whenever you add a new external dependency to a lockfile, record the package name and its `License: <SPDX>` entry in `{notices}`."
+                ));
+            }
+            if gov_cfg.enforce_ci_parity {
+                gov_lines.push(format!(
+                    "- **CI parity enforced**: every non-exempt `[[checks]]` command in `tsf.toml` must remain represented in `{}`.",
+                    gov_cfg.effective_ci_parity_workflow_path()
+                ));
+            }
+            effective_system_prompt.push_str(&gov_lines.join("\n"));
+        }
+
         let mut staged_files: Vec<(&str, String, &str)> = vec![
             (
                 claude_settings_path.as_str(),
@@ -2206,6 +2237,13 @@ impl RunnerAgentRunExecutor {
                 for pat in [".tsf.toml", ".tsf/**"] {
                     if !effective_immutable_globs.iter().any(|g| g == pat) {
                         effective_immutable_globs.push(pat.to_string());
+                    }
+                }
+            }
+            if let Some(gov_cfg) = base_repo_cfg.map(|c| &c.governance) {
+                for pat in gov_cfg.effective_protected_license_files() {
+                    if !effective_immutable_globs.iter().any(|g| g == &pat) {
+                        effective_immutable_globs.push(pat);
                     }
                 }
             }

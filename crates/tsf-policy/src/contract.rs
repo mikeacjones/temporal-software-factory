@@ -1186,6 +1186,21 @@ pub fn evaluate_base_anchored_repo_config(
     // 7. `[perf_optimize]` anchored strictly to `base_sha`.
     let effective_perf_optimize = base.perf_optimize.clone();
 
+    // 8. `[ci_automation]` (ADR-0023) and `[governance]` (ADR-0024) are part of the trusted
+    //    Project Constitution and may never be altered or relaxed by a PR `.tsf.toml` edit.
+    if head_cfg.ci_automation != base.ci_automation {
+        relaxations.push(
+            "[ci_automation] section was altered from base_sha .tsf.toml (requires human operator change)"
+                .into(),
+        );
+    }
+    if head_cfg.governance != base.governance {
+        relaxations.push(
+            "[governance] project constitution was altered from base_sha .tsf.toml (requires human operator change)"
+                .into(),
+        );
+    }
+
     let has_relaxations = !relaxations.is_empty();
     let (force_human_merge, rejected_fault) = if has_relaxations {
         match autonomy_mode {
