@@ -1102,9 +1102,12 @@ impl LiveLibraryReleaseExecutor {
 }
 
 fn resolve_branch_head_sha(mirror_path: &Path, base_branch: &str) -> Result<String, String> {
+    // In a bare `--mirror` repository, `git fetch --prune origin` updates `refs/heads/<branch>`
+    // authoritatively, whereas `refs/remotes/origin/<branch>` may remain stale from an earlier
+    // rework fetch (Fix #78). Always check `refs/heads/<branch>` first!
     let candidates = [
-        format!("refs/remotes/origin/{base_branch}"),
         format!("refs/heads/{base_branch}"),
+        format!("refs/remotes/origin/{base_branch}"),
         "HEAD".to_string(),
     ];
     for ref_name in candidates {
