@@ -30,6 +30,11 @@ use crate::process::{
 /// Default OrbStack Linux Runner container image (built from `docker/tsf-linux-runner.Dockerfile`).
 pub const DEFAULT_LINUX_RUNNER_IMAGE: &str = "tsf-linux-runner:spike";
 
+/// Internal host-only env key recognized by [`build_docker_run_args`]: stripped from guest `-e`
+/// flags and translated into a read-only `-v <host_dir>:/opt/tsf-toolchains:ro` bind mount
+/// (ADR-0028, Fix #72).
+pub const HOST_TOOLCHAINS_MOUNT_ENV_KEY: &str = "TSF_INTERNAL_HOST_TOOLCHAINS_DIR";
+
 /// Environment variable overriding the default Linux Runner container image.
 pub const LINUX_RUNNER_IMAGE_ENV: &str = "TSF_LINUX_RUNNER_IMAGE";
 
@@ -266,6 +271,17 @@ pub fn build_docker_run_args(spec: &RunnerContainerSpec) -> Result<Vec<String>, 
     }
 
     for (k, v) in &spec.env {
+        if k == HOST_TOOLCHAINS_MOUNT_ENV_KEY {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() && Path::new(trimmed).is_dir() {
+                args.push("-v".to_string());
+                args.push(format!(
+                    "{trimmed}:{}:ro",
+                    tsf_policy::toolchain::GUEST_TOOLCHAINS_MOUNT_PATH
+                ));
+            }
+            continue;
+        }
         args.push("-e".to_string());
         args.push(format!("{k}={v}"));
     }

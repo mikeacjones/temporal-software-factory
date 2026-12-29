@@ -153,6 +153,16 @@ impl ReleaseStepRunner for ScratchCheckoutReleaseRunner {
                 cmd.args(["run", "--rm", "-w", "/workspace/repo", "-v"]);
                 cmd.arg(format!("{}:/workspace/repo", work.display()));
                 for (k, v) in env_vars {
+                    if k == tsf_adapters::runner::HOST_TOOLCHAINS_MOUNT_ENV_KEY {
+                        let trimmed = v.trim();
+                        if !trimmed.is_empty() && Path::new(trimmed).is_dir() {
+                            cmd.arg("-v").arg(format!(
+                                "{trimmed}:{}:ro",
+                                tsf_policy::toolchain::GUEST_TOOLCHAINS_MOUNT_PATH
+                            ));
+                        }
+                        continue;
+                    }
                     cmd.arg("-e").arg(format!("{k}={v}"));
                 }
                 cmd.arg(image);
@@ -163,6 +173,9 @@ impl ReleaseStepRunner for ScratchCheckoutReleaseRunner {
                 let mut cmd = Command::new("bash");
                 cmd.args(["-lc", command]).current_dir(&work);
                 for (k, v) in env_vars {
+                    if k == tsf_adapters::runner::HOST_TOOLCHAINS_MOUNT_ENV_KEY {
+                        continue;
+                    }
                     cmd.env(k, v);
                 }
                 cmd.output()
@@ -687,6 +700,18 @@ impl LiveLibraryReleaseExecutor {
         base_env.insert("TSF_RELEASE_SHA".into(), head_sha.clone());
         base_env.insert("TSF_RELEASE_REPO".into(), repo_slug.clone());
         base_env.insert("TSF_RELEASE_LIVE".into(), "0".into());
+        if repo_cfg.runner.pool != tsf_policy::config::RunnerPool::MacosXcode {
+            for (k, v) in crate::runner_common::prepare_branch_toolchain_env(
+                &self.cfg.state_dir,
+                &mirror_path,
+                &head_sha,
+                &repo_cfg.runner.toolchains,
+            )
+            .await
+            {
+                base_env.insert(k, v);
+            }
+        }
 
         // 3. Stage 2: Pre-tag clean-room consumer smoke tests (MUST pass before any tag is pushed!).
         for smoke_cmd in &repo_cfg.release.pre_tag_smoke_commands {

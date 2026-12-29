@@ -826,6 +826,7 @@ mod tests {
                 ("lint".into(), RunnerPool::LinuxStandard),
             ]),
             lsp_plugins: None,
+            toolchains: BTreeMap::new(),
         };
         let mapped = portable_requirements_from_v1_runner(&cfg);
         assert_eq!(mapped.default.timeout_minutes, 35);

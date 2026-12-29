@@ -801,6 +801,15 @@ impl RunnerAdversarialStage1Executor {
                 for (k, v) in simulator_adhoc_signing_env() {
                     container_env.push((k.to_string(), v.to_string()));
                 }
+            } else {
+                let toolchain_env = crate::runner_common::prepare_branch_toolchain_env(
+                    &self.cfg.state_dir,
+                    &mirror_dir,
+                    &input.head_sha,
+                    &head_cfg.runner.toolchains,
+                )
+                .await;
+                container_env.extend(toolchain_env);
             }
 
             let container_image = admitted_backend

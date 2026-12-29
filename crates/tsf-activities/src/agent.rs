@@ -1347,6 +1347,35 @@ impl RunnerAgentRunExecutor {
             for (k, v) in simulator_adhoc_signing_env() {
                 container_env.push((k.to_string(), v.to_string()));
             }
+        } else {
+            let eff_checkout_sha = input
+                .head_sha
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(&input.base_sha);
+            let eff_git_host = input
+                .git_host
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| tsf_policy::identity::GitHostId(s.trim().to_string()))
+                .unwrap_or_else(tsf_policy::identity::GitHostId::github);
+            if let Ok(mirror_path) = BareMirrorStore::in_state_dir(&self.cfg.state_dir)
+                .repo_mirror_path_for_host(&eff_git_host, &input.owner, &input.repo)
+            {
+                let empty_toolchains = std::collections::BTreeMap::new();
+                let cfg_toolchains = base_repo_cfg
+                    .as_ref()
+                    .map(|c| &c.runner.toolchains)
+                    .unwrap_or(&empty_toolchains);
+                let toolchain_env = crate::runner_common::prepare_branch_toolchain_env(
+                    &self.cfg.state_dir,
+                    &mirror_path,
+                    eff_checkout_sha,
+                    cfg_toolchains,
+                )
+                .await;
+                container_env.extend(toolchain_env);
+            }
         }
 
         // 7a. Phase 4C unified `RunnerBackend::execute` path (Spec §3.3, ADR-0021):

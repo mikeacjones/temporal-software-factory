@@ -27,8 +27,13 @@ use tsf_adapters::github_webhook::DEFAULT_GITHUB_WEB_BASE_URL;
 use tsf_adapters::keychain::{FactoryKeychain, SecretStore};
 use tsf_adapters::process::{OnSpawnCallback, SpawnedProcessInfo};
 use tsf_adapters::reaper::{ActiveRunLease, current_boot_session_uuid, write_active_run_lease};
-use tsf_adapters::runner::{ContainerExecOutput, EgressGuardStatus, Runner};
+use tsf_adapters::runner::{
+    ContainerExecOutput, EgressGuardStatus, HOST_TOOLCHAINS_MOUNT_ENV_KEY, Runner,
+};
 use tsf_adapters::time::current_unix_secs;
+use tsf_adapters::toolchain_store::{
+    HostToolchainStore, ToolchainStoreError, host_linux_runner_arch,
+};
 use tsf_policy::config::{
     GitHostAdapterKind, HostConfig, ProjectRepoEntry, ProjectsConfig, RepoConfig, RepoRole,
 };
@@ -1459,6 +1464,87 @@ pub async fn exec_cancellable_params(
     } else {
         run_fut.await
     }
+}
+
+/// Resolve and host-provision any compiler toolchains pinned by `commit_sha` (`.blood-version`,
+/// `.zig-version`, `[runner.toolchains]`, or `.github/workflows/ci.yml`), returning the read-only
+/// mount + `PATH` env entries for Linux runner containers (ADR-0028, Fix #72).
+pub async fn prepare_branch_toolchain_env(
+    state_dir: &Path,
+    mirror_dir: &Path,
+    commit_sha: &str,
+    config_toolchains: &std::collections::BTreeMap<String, String>,
+) -> Vec<(String, String)> {
+    if commit_sha.trim().is_empty() || !mirror_dir.exists() {
+        return Vec::new();
+    }
+    let read_blob = |rel_path: &str| -> Option<String> {
+        let out = Command::new("git")
+            .arg("--git-dir")
+            .arg(mirror_dir)
+            .args(["show", &format!("{commit_sha}:{rel_path}")])
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .output()
+            .ok()?;
+        out.status
+            .success()
+            .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+    };
+
+    let blood_file = read_blob(".blood-version");
+    let zig_file = read_blob(".zig-version");
+    let ci_yaml = read_blob(".github/workflows/ci.yml")
+        .or_else(|| read_blob(".github/workflows/ci.yaml"));
+
+    let pins = tsf_policy::toolchain::resolve_repo_toolchain_pins(
+        config_toolchains,
+        blood_file.as_deref(),
+        zig_file.as_deref(),
+        ci_yaml.as_deref(),
+    );
+    if pins.is_empty() {
+        return Vec::new();
+    }
+
+    let store = HostToolchainStore::in_state_dir(state_dir);
+    let arch = host_linux_runner_arch();
+    let mut ready_pins = Vec::new();
+    for pin in pins {
+        match store.ensure_provisioned(pin.kind, &pin.version, arch).await {
+            Ok(_) => ready_pins.push(pin),
+            Err(ToolchainStoreError::UnsupportedDownload { .. }) => {
+                if store
+                    .get_installed(pin.kind, &pin.version)
+                    .ok()
+                    .flatten()
+                    .is_some()
+                {
+                    ready_pins.push(pin);
+                }
+            }
+            Err(err) => {
+                tracing::warn!(
+                    toolchain = %pin.kind,
+                    version = %pin.version,
+                    error = %err,
+                    "failed to provision pinned toolchain on host; falling back to container image default"
+                );
+            }
+        }
+    }
+
+    let Some(path_val) = tsf_policy::toolchain::build_container_path_with_toolchains(&ready_pins)
+    else {
+        return Vec::new();
+    };
+
+    vec![
+        (
+            HOST_TOOLCHAINS_MOUNT_ENV_KEY.to_string(),
+            store.root_dir().to_string_lossy().into_owned(),
+        ),
+        ("PATH".to_string(), path_val),
+    ]
 }
 
 #[cfg(test)]

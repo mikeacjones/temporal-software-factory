@@ -56,6 +56,7 @@ pub mod tart_runner;
 pub mod telemetry;
 pub mod ticket_tracker;
 pub mod time;
+pub mod toolchain_store;
 pub mod upstream_watch;
 
 // Re-export policy config error/types seam for downstream adapters.

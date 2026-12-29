@@ -1203,7 +1203,7 @@ impl UpstreamWatchExecutor for LiveUpstreamWatchExecutor {
                 .unwrap_or(project.max_timeout_minutes);
 
             let mirrors = BareMirrorStore::in_state_dir(&self.cfg.state_dir);
-            let prompt_file_contents = mirrors
+            let mut prompt_file_contents = mirrors
                 .read_blob(&input.owner, &input.repo, &base_sha, &input.prompt_file)
                 .ok()
                 .flatten()
@@ -1214,6 +1214,55 @@ impl UpstreamWatchExecutor for LiveUpstreamWatchExecutor {
                         input.owner, input.repo, input.schedule_name
                     )
                 });
+
+            // ADR-0028 (Fix #72): If this upstream watch tracks a host-managed compiler toolchain
+            // (e.g. `anomalyco/blood`), automatically download & SHA-256-verify the observed
+            // version into `<state_dir>/toolchains/` before assessment so the upgrade PR can
+            // compile & pass all Brakes against the new toolchain in parallel without rebuilding
+            // the host Docker image.
+            if let Some(cfg) = repo_cfg.as_ref()
+                && let Some(sched) = cfg.schedules.iter().find(|s| s.name == input.schedule_name)
+                && let Some(watch_cfg) = sched.watch.as_ref()
+                && let tsf_policy::config::UpstreamWatchSource::GithubReleases { repo, .. } =
+                    &watch_cfg.source
+                && let Some(kind) =
+                    tsf_policy::toolchain::ManagedToolchainKind::from_upstream_github_repo(repo)
+            {
+                let store = tsf_adapters::toolchain_store::HostToolchainStore::in_state_dir(
+                    &self.cfg.state_dir,
+                );
+                let arch = tsf_adapters::toolchain_store::host_linux_runner_arch();
+                match store
+                    .ensure_provisioned(kind, &assessment.observed_version, arch)
+                    .await
+                {
+                    Ok(prov) => {
+                        prompt_file_contents.push_str(&format!(
+                            "\n\n### Host Multi-Version Toolchain Provisioning (ADR-0028)\n\
+                             TSF has already downloaded and SHA-256-verified `{}` v`{}` into the host \
+                             toolchain store (`{}` mounted read-only in Linux runners, sha256 `{}`).\n\
+                             Any upgrade PR that updates `{}` or `BLOOD_VERSION` in `.github/workflows/ci.yml` \
+                             will automatically compile and verify against `{}` v`{}` in parallel without \
+                             disrupting branches still targeting the previous version.\n",
+                            prov.kind,
+                            prov.version,
+                            prov.guest_bin_dir,
+                            &prov.sha256[..prov.sha256.len().min(16)],
+                            prov.kind.version_file_name(),
+                            prov.kind,
+                            prov.version,
+                        ));
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            toolchain = %kind,
+                            version = %assessment.observed_version,
+                            error = %err,
+                            "ADR-0028 upstream_watch pre-provisioning failed; continuing assessment"
+                        );
+                    }
+                }
+            }
 
             let discoveries = self.load_discoveries(&input.project_id, input.now_ms);
             let blackboard = render_evidence_blackboard_for_role(

@@ -54,6 +54,34 @@ fn docker_run_args_enforce_ulid_labels_cgroup_caps_tmpfs_and_safe_named_caches()
         "must never mount mutable target/, DerivedData, or macOS-only swiftpm on Linux"
     );
 
+    // ADR-0028: HOST_TOOLCHAINS_MOUNT_ENV_KEY translates into strictly read-only
+    // `/opt/tsf-toolchains:ro` mount and never leaks as a guest `-e` env var.
+    let tc_dir = TempDir::new().unwrap();
+    let tc_spec = RunnerContainerSpec {
+        env: vec![
+            ("CI".into(), "true".into()),
+            (
+                tsf_adapters::runner::HOST_TOOLCHAINS_MOUNT_ENV_KEY.into(),
+                tc_dir.path().to_string_lossy().into_owned(),
+            ),
+            (
+                "PATH".into(),
+                "/opt/tsf-toolchains/blood/v0.0.26:/usr/local/bin:/usr/bin:/bin".into(),
+            ),
+        ],
+        ..std_spec.clone()
+    };
+    let tc_args = build_docker_run_args(&tc_spec).expect("valid toolchain mount spec");
+    assert!(tc_args.windows(2).any(|w| {
+        w[0] == "-v" && w[1] == format!("{}:/opt/tsf-toolchains:ro", tc_dir.path().display())
+    }));
+    assert!(
+        !tc_args
+            .iter()
+            .any(|a| a.contains(tsf_adapters::runner::HOST_TOOLCHAINS_MOUNT_ENV_KEY)),
+        "internal host mount env key must never leak into guest -e flags"
+    );
+
     // Heavy pool uses 16g / 8 vCPU
     let heavy_spec = RunnerContainerSpec {
         pool: RunnerPool::LinuxHeavy,

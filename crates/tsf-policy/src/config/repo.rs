@@ -508,6 +508,9 @@ pub struct RunnerConfig {
     /// Explicit opt-in `lspServers`-only plugin allowlist (Spec §4.5, ADR-0018).
     #[serde(default)]
     pub lsp_plugins: Option<crate::skills::LspPluginsConfig>,
+    /// Optional declarative compiler toolchain pins (e.g. `{ blood = "0.0.26" }`, ADR-0028).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub toolchains: BTreeMap<String, String>,
 }
 
 /// GitHub pull request merge strategy (`#76`).
@@ -1045,6 +1048,16 @@ impl RepoConfig {
 
         if let Some(lsp) = &self.runner.lsp_plugins {
             lsp.validate().map_err(ConfigError::validation)?;
+        }
+
+        for (tool, ver) in &self.runner.toolchains {
+            crate::toolchain::ManagedToolchainKind::from_str(tool)
+                .map_err(ConfigError::validation)?;
+            if crate::toolchain::normalize_toolchain_version(ver).is_none() {
+                return Err(ConfigError::validation(format!(
+                    "runner.toolchains.{tool}='{ver}' is not a valid SemVer version"
+                )));
+            }
         }
 
         if self.git.base_branch.trim().is_empty() {

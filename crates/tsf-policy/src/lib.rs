@@ -37,6 +37,7 @@ pub mod review;
 pub mod rework;
 pub mod self_healing;
 pub mod skills;
+pub mod toolchain;
 pub mod triage;
 pub mod trigger;
 pub mod ui;
