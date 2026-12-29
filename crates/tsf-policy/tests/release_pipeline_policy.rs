@@ -137,6 +137,9 @@ fn eligibility_gates_enforce_checks_ci_quarantine_governance_and_major_human_gat
         prerelease_channel: None,
         rationale: "Epic #1 and #2 landed".into(),
         release_notes_md: Some("## Added\n- Live client and core FFI bridge".into()),
+        blocker_title: None,
+        blocker_dedupe_key: None,
+        blocker_details_md: None,
     };
 
     // 1. All gates green -> Approved for autonomous minor release `v0.2.0`!
@@ -168,11 +171,35 @@ fn eligibility_gates_enforce_checks_ci_quarantine_governance_and_major_human_gat
         prerelease_channel: None,
         rationale: "Ready for 1.0 GA".into(),
         release_notes_md: Some("## 1.0.0 GA".into()),
+        blocker_title: None,
+        blocker_dedupe_key: None,
+        blocker_details_md: None,
     };
     assert!(matches!(
         evaluate_release_eligibility(&major_prop, &clean_input, &cfg),
         ReleaseEligibilityOutcome::RequiresHumanApproval { ref tag_name, .. } if tag_name == "v1.0.0"
     ));
+
+    // 3b. ReportBlocker validates required fields and yields BlockerReported with normalized dedupe key.
+    let blocker_prop = ReleaseProposal {
+        action: ReleaseStewardAction::ReportBlocker,
+        bump: None,
+        prerelease_channel: None,
+        rationale: "Clean-room consumer smoke fails on external package capability check".into(),
+        release_notes_md: None,
+        blocker_title: Some("fix(release): remove host Env/Fs caps from pkg/temporal".into()),
+        blocker_dedupe_key: Some("Consumer Smoke: pkg/temporal caps!".into()),
+        blocker_details_md: Some("15 definitions refused by blood check".into()),
+    };
+    assert_eq!(
+        evaluate_release_eligibility(&blocker_prop, &clean_input, &cfg),
+        ReleaseEligibilityOutcome::BlockerReported {
+            title: "fix(release): remove host Env/Fs caps from pkg/temporal".into(),
+            dedupe_key: "consumer-smoke--pkg-temporal-caps".into(),
+            details_md: "15 definitions refused by blood check".into(),
+            rationale: "Clean-room consumer smoke fails on external package capability check".into(),
+        }
+    );
     let mut approved_input = clean_input;
     approved_input.human_approved = true;
     assert!(matches!(

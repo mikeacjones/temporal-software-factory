@@ -160,6 +160,10 @@ impl ReleaseBumpKind {
 pub enum ReleaseStewardAction {
     NoReleaseNeeded,
     CutRelease,
+    /// A milestone would be releasable except a concrete defect breaks a release gate
+    /// (consumer smoke failure, packaging/capability error, artifact build error, etc.);
+    /// triggers host-side deduplicated `tsf:self-heal` + `tsf:ready` repair ticket creation.
+    ReportBlocker,
 }
 
 /// Structured proposal submitted via `submit_proposal` by `AgentTaskRole::ReleaseSteward`.
@@ -172,11 +176,22 @@ pub struct ReleaseProposal {
     /// Optional prerelease channel label (e.g. `"alpha"`, `"rc"`) when `bump == Prerelease`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prerelease_channel: Option<String>,
-    /// Concise human-readable justification for cutting or deferring the release.
+    /// Concise human-readable justification for cutting, deferring, or reporting a blocker.
     pub rationale: String,
     /// Markdown release notes summarizing user-facing changes (required when `action == CutRelease`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub release_notes_md: Option<String>,
+    /// Concise repair ticket title (required when `action == ReportBlocker`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocker_title: Option<String>,
+    /// Stable lowercase dedupe key (e.g. `"consumer-smoke-pkg-temporal-caps"`) used to avoid
+    /// opening duplicate repair tickets across scheduled steward ticks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocker_dedupe_key: Option<String>,
+    /// Concrete diagnostics, failing command/output, and acceptance criteria for the autonomous
+    /// repair ticket (required when `action == ReportBlocker`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocker_details_md: Option<String>,
 }
 
 impl ReleaseProposal {
@@ -200,6 +215,32 @@ impl ReleaseProposal {
                 {
                     errs.push(
                         "ReleaseProposal.release_notes_md must not be empty when action=cut_release"
+                            .into(),
+                    );
+                }
+            }
+            ReleaseStewardAction::ReportBlocker => {
+                if self
+                    .blocker_title
+                    .as_deref()
+                    .map(str::trim)
+                    .unwrap_or("")
+                    .is_empty()
+                {
+                    errs.push(
+                        "ReleaseProposal.blocker_title must not be empty when action=report_blocker"
+                            .into(),
+                    );
+                }
+                if self
+                    .blocker_details_md
+                    .as_deref()
+                    .map(str::trim)
+                    .unwrap_or("")
+                    .is_empty()
+                {
+                    errs.push(
+                        "ReleaseProposal.blocker_details_md must not be empty when action=report_blocker"
                             .into(),
                     );
                 }
@@ -357,6 +398,12 @@ pub enum ReleaseEligibilityOutcome {
     NoReleaseNeeded {
         reason: String,
     },
+    BlockerReported {
+        title: String,
+        dedupe_key: String,
+        details_md: String,
+        rationale: String,
+    },
     Approved {
         target_version: SemverVersion,
         tag_name: String,
@@ -385,6 +432,41 @@ pub fn evaluate_release_eligibility(
     if proposal.action == ReleaseStewardAction::NoReleaseNeeded {
         return ReleaseEligibilityOutcome::NoReleaseNeeded {
             reason: proposal.rationale.clone(),
+        };
+    }
+    if proposal.action == ReleaseStewardAction::ReportBlocker {
+        let title = proposal
+            .blocker_title
+            .as_deref()
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let raw_key = proposal
+            .blocker_dedupe_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(title.as_str());
+        let dedupe_key: String = raw_key
+            .to_ascii_lowercase()
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+            .collect::<String>()
+            .trim_matches('-')
+            .chars()
+            .take(80)
+            .collect();
+        let details_md = proposal
+            .blocker_details_md
+            .as_deref()
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        return ReleaseEligibilityOutcome::BlockerReported {
+            title,
+            dedupe_key,
+            details_md,
+            rationale: proposal.rationale.clone(),
         };
     }
 

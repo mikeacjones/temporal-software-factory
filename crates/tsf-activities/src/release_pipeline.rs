@@ -641,6 +641,71 @@ impl LiveLibraryReleaseExecutor {
             ReleaseEligibilityOutcome::NoReleaseNeeded { reason } => {
                 return Ok(ExecuteLibraryReleaseOutcome::NoReleaseNeeded { reason });
             }
+            ReleaseEligibilityOutcome::BlockerReported {
+                title,
+                dedupe_key,
+                details_md,
+                rationale,
+            } => {
+                let repair_issue = if !input.dry_run
+                    && repo_cfg.self_healing.enabled
+                    && repo_cfg.self_healing.auto_open_repair_ticket
+                {
+                    let marker = format!("<!-- tsf-release-blocker: steward key={dedupe_key} -->");
+                    let body = format!(
+                        "{marker}\n\n\
+                         Autonomous `ReleaseSteward` detected a release blocker on `{}` @ `{}`:\n\n\
+                         {rationale}\n\n\
+                         ## Blocker Details & Acceptance Criteria\n\n\
+                         {details_md}\n",
+                        repo_cfg.git.base_branch,
+                        &head_sha[..head_sha.len().min(12)],
+                    );
+                    self.cfg
+                        .github
+                        .ensure_release_blocker_repair_issue(
+                            &input.owner,
+                            &input.repo,
+                            &marker,
+                            &title,
+                            &body,
+                        )
+                        .await
+                        .ok()
+                        .flatten()
+                } else {
+                    None
+                };
+                let summary = match repair_issue {
+                    Some(num) => {
+                        format!("ReleaseSteward reported blocker (repair ticket #{num}): {title}")
+                    }
+                    None => format!("ReleaseSteward reported blocker: {title}"),
+                };
+                let row = LibraryReleaseRow {
+                    release_id: format!(
+                        "rel-blocker-{}-{}",
+                        input.project_id,
+                        &head_sha[..head_sha.len().min(12)]
+                    ),
+                    project_id: input.project_id.clone(),
+                    repo: repo_slug,
+                    tag_name: "unreleased".into(),
+                    version: "0.0.0".into(),
+                    target_sha: head_sha,
+                    status: "steward_blocker_reported".into(),
+                    release_url: None,
+                    artifacts: Vec::new(),
+                    rationale: summary.clone(),
+                    created_at_ms: now_ms,
+                    updated_at_ms: now_ms,
+                };
+                let guard = self.cfg.ledger.lock().expect("poisoned RunsLedger mutex");
+                let _ = guard.upsert_library_release(&row);
+                return Ok(ExecuteLibraryReleaseOutcome::Blocked {
+                    reasons: vec![summary],
+                });
+            }
             ReleaseEligibilityOutcome::Blocked { reasons } => {
                 return Ok(ExecuteLibraryReleaseOutcome::Blocked { reasons });
             }
@@ -1268,7 +1333,8 @@ impl ReleaseStewardExecutor for LiveLibraryReleaseExecutor {
             let system_prompt = "You are the autonomous read-only ReleaseSteward for this repository (ADR-0026).\n\
                 Inspect the repository state, PARITY.md / CHANGELOG.md / manifests, and the commits since the latest release tag.\n\
                 Decide whether the current default branch HEAD warrants cutting a new SemVer release right now:\n\
-                - Submit `action = \"no_release_needed\"` if changes are incomplete, mid-epic, or purely internal chores.\n\
+                - Submit `action = \"no_release_needed\"` ONLY if changes are incomplete, mid-epic, or purely internal chores (nothing is broken, just not ready to cut yet).\n\
+                - Submit `action = \"report_blocker\"` with `blocker_title`, stable lowercase `blocker_dedupe_key`, `blocker_details_md` (exact failing command/error + concrete acceptance criteria), and `rationale` whenever a milestone WOULD be releasable except a concrete defect breaks a release gate (e.g., failing consumer smoke test, external-package capability refusal, broken artifact build, or packaging error). Never silently defer a broken release gate with `no_release_needed` — reporting a blocker automatically opens ONE deduplicated `tsf:self-heal` + `tsf:ready` repair ticket so the factory fixes it autonomously.\n\
                 - Submit `action = \"cut_release\"` with `bump` (`patch`, `minor`, `major`, or `prerelease`), optional `prerelease_channel` (e.g. `alpha` or `rc`), `rationale`, and concise `release_notes_md` when a cohesive user-facing milestone or fix is ready.\n\
                 Never edit files or run `git tag` — the deterministic host `[release]` pipeline validates all gates, builds prebuilt artifacts, signs the tag, and publishes the GitHub Release."
                 .to_string();

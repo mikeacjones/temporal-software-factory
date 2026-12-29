@@ -242,6 +242,9 @@ content_type = "application/gzip"
         prerelease_channel: None,
         rationale: "Initial 0.1.0 release".into(),
         release_notes_md: Some("## Highlights\n- Initial SDK release".into()),
+        blocker_title: None,
+        blocker_dedupe_key: None,
+        blocker_details_md: None,
     };
 
     // 2. Without passing PostMergeCheck in ledger -> Blocked with zero tags pushed!
@@ -372,6 +375,9 @@ content_type = "application/gzip"
                 prerelease_channel: None,
                 rationale: "1.0.0 GA".into(),
                 release_notes_md: Some("GA".into()),
+                blocker_title: None,
+                blocker_dedupe_key: None,
+                blocker_details_md: None,
             },
             human_approved: false,
             dry_run: false,
@@ -520,6 +526,9 @@ cmd = "true"
                 prerelease_channel: None,
                 rationale: "Initial release".into(),
                 release_notes_md: Some("Initial release".into()),
+                blocker_title: None,
+                blocker_dedupe_key: None,
+                blocker_details_md: None,
             },
             human_approved: false,
             dry_run: false,
@@ -546,4 +555,39 @@ cmd = "true"
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].status, "pre_smoke_failed");
     assert!(rows[0].rationale.contains("repair ticket #100"));
+
+    // Steward-reported blocker also opens ONE deduplicated self-heal ticket without tagging.
+    let blocker_out = exec
+        .execute(ExecuteLibraryReleaseInput {
+            project_id: "demo-smoke".into(),
+            owner: "mikeacjones".into(),
+            repo: "demo-smoke".into(),
+            proposal: ReleaseProposal {
+                action: ReleaseStewardAction::ReportBlocker,
+                bump: None,
+                prerelease_channel: None,
+                rationale: "External package capability check refuses 15 definitions".into(),
+                release_notes_md: None,
+                blocker_title: Some("fix(release): separate host Env/Fs from pkg/temporal".into()),
+                blocker_dedupe_key: Some("pkg-temporal-external-caps".into()),
+                blocker_details_md: Some("Run `scripts/release-consumer-smoke.sh` to reproduce.".into()),
+            },
+            human_approved: false,
+            dry_run: false,
+            remote_url_override: Some(remote_bare.to_string_lossy().into_owned()),
+            skip_mirror_sync: true,
+        })
+        .await
+        .unwrap();
+    assert!(
+        matches!(blocker_out, ExecuteLibraryReleaseOutcome::Blocked { ref reasons } if reasons[0].contains("repair ticket #101")),
+        "expected Blocked with repair ticket #101, got {blocker_out:?}"
+    );
+    let g = gh_state.lock().unwrap();
+    assert_eq!(g.repair_issues.len(), 2);
+    assert_eq!(
+        g.repair_issues[1].0,
+        "<!-- tsf-release-blocker: steward key=pkg-temporal-external-caps -->"
+    );
+    assert!(g.repair_issues[1].2.contains("scripts/release-consumer-smoke.sh"));
 }
