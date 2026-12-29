@@ -919,8 +919,20 @@ impl RunWorkflow {
                             check_group_name: req.check_group_name.clone(),
                         };
 
+                        let base_s2c = input.timing.run_timeout();
+                        let expanded_s2c = runner_activity_start_to_close_timeout(
+                            base_s2c,
+                            check_input.resolved_plan.as_ref().and_then(|p| p.timeout_minutes),
+                        );
+                        let effective_s2c = if expanded_s2c > base_s2c
+                            && ctx.patched("fix-runner-start-to-close-headroom-v1")
+                        {
+                            expanded_s2c
+                        } else {
+                            base_s2c
+                        };
                         let check_opts = ActivityOptions::with_start_to_close_timeout(
-                            input.timing.run_timeout(),
+                            effective_s2c,
                         )
                         .task_queue(runner_queue.clone())
                         .heartbeat_timeout(input.timing.heartbeat_timeout())
@@ -1887,8 +1899,20 @@ impl RunWorkflow {
                                 autonomy_mode: req.autonomy_mode,
                                 resolved_plan: Some(plan.clone()),
                             };
+                            let base_s2c = input.timing.run_timeout();
+                            let expanded_s2c = runner_activity_start_to_close_timeout(
+                                base_s2c,
+                                plan.timeout_minutes,
+                            );
+                            let effective_s2c = if expanded_s2c > base_s2c
+                                && ctx.patched("fix-runner-start-to-close-headroom-v1")
+                            {
+                                expanded_s2c
+                            } else {
+                                base_s2c
+                            };
                             let agent_opts = ActivityOptions::with_start_to_close_timeout(
-                                input.timing.run_timeout(),
+                                effective_s2c,
                             )
                             .task_queue(runner_queue.clone())
                             .heartbeat_timeout(input.timing.heartbeat_timeout())
@@ -2806,6 +2830,21 @@ async fn resolve_execution_plan_activity(
     ctx.execute_activity(OrchestratorActivities::resolve_execution_plan, req, opts)
         .await
         .map_err(Box::new)
+}
+
+/// Ensure Temporal's outer `StartToClose` timeout always includes `+180s` of headroom above the
+/// admitted container's `timeout_minutes` so graceful `T-30s` deadline termination, bundle
+/// extraction, transcript archival, and container teardown complete cleanly before Temporal
+/// fires `StartToClose` (Fix #73).
+fn runner_activity_start_to_close_timeout(
+    base_run_timeout: Duration,
+    plan_timeout_minutes: Option<u32>,
+) -> Duration {
+    let Some(mins) = plan_timeout_minutes else {
+        return base_run_timeout;
+    };
+    let with_headroom = Duration::from_secs(u64::from(mins).saturating_mul(60).saturating_add(180));
+    base_run_timeout.max(with_headroom)
 }
 
 /// Return `true` when an [`ActivityExecutionError`] represents a fail-closed `StaleExecutionPlan`
