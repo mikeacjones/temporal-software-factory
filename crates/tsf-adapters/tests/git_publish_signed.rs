@@ -923,3 +923,125 @@ fn fix61_clean_host_squash_signs_single_pr_linked_commit_carries_forward_and_sho
         other => panic!("expected Squashed onto base2, got {other:?}"),
     }
 }
+
+#[test]
+fn fix63b_rework_merging_main_with_workflow_change_does_not_trigger_false_forbidden_path() {
+    use tsf_adapters::git_publish::inspect_bundle_changed_paths;
+
+    let tmp = TempDir::new().unwrap();
+    let remote_bare = tmp.path().join("remote.git");
+    let work = tmp.path().join("work");
+
+    run_git(
+        tmp.path(),
+        &["init", "--bare", "--initial-branch=main", remote_bare.to_str().unwrap()],
+    );
+    run_git(
+        tmp.path(),
+        &["clone", remote_bare.to_str().unwrap(), work.to_str().unwrap()],
+    );
+    run_git(&work, &["config", "user.name", "Michael Jones"]);
+    run_git(
+        &work,
+        &["config", "user.email", "25686778+mikeacjones@users.noreply.github.com"],
+    );
+    fs::create_dir_all(work.join(".github/workflows")).unwrap();
+    fs::write(work.join(".github/workflows/ci.yml"), "name: CI\nrun: blood test\n").unwrap();
+    fs::write(work.join("lib.blood"), "pub fn v() -> i32 { 1 }\n").unwrap();
+    run_git(&work, &["add", "."]);
+    run_git(&work, &["commit", "-m", "chore: init"]);
+    let base1 = run_git(&work, &["rev-parse", "HEAD"]);
+    run_git(&work, &["push", "-u", "origin", "main"]);
+
+    // 1. Open PR branch from base1 editing only `lib.blood`.
+    run_git(&work, &["checkout", "-b", "feat-workflow"]);
+    fs::write(work.join("lib.blood"), "pub fn v() -> i32 { 2 }\n").unwrap();
+    run_git(&work, &["add", "lib.blood"]);
+    run_git(&work, &["commit", "-m", "feat: update lib"]);
+    let pr_tip = run_git(&work, &["rev-parse", "HEAD"]);
+    run_git(&work, &["push", "-u", "origin", "feat-workflow"]);
+
+    // 2. Maintainer merges a workflow edit onto `main` (`base2`).
+    run_git(&work, &["checkout", "main"]);
+    fs::write(
+        work.join(".github/workflows/ci.yml"),
+        "name: CI\nrun: blood test --skip-tag core-ffi\n",
+    )
+    .unwrap();
+    run_git(&work, &["add", ".github/workflows/ci.yml"]);
+    run_git(&work, &["commit", "-m", "chore(ci): skip core-ffi"]);
+    let base2 = run_git(&work, &["rev-parse", "HEAD"]);
+    run_git(&work, &["push", "origin", "main"]);
+
+    // Clone bare mirror containing both `main` (`base2`) and `feat-workflow` (`pr_tip`).
+    let mirror_path = tmp.path().join("mirror.git");
+    run_git(
+        tmp.path(),
+        &[
+            "clone",
+            "--bare",
+            remote_bare.to_str().unwrap(),
+            mirror_path.to_str().unwrap(),
+        ],
+    );
+
+    // 3. Rework merges `main` (`base2`) into `feat-workflow` and edits `lib.blood` (NEVER edits ci.yml!).
+    run_git(&work, &["checkout", "feat-workflow"]);
+    run_git(&work, &["merge", "--no-edit", "main"]);
+    fs::write(work.join("lib.blood"), "pub fn v() -> i32 { 3 }\n").unwrap();
+    run_git(&work, &["add", "lib.blood"]);
+    run_git(&work, &["commit", "-m", "fix: rework after merging main"]);
+    let bundle_ok = tmp.path().join("rework-ok.bundle");
+    run_git(
+        &work,
+        &[
+            "bundle",
+            "create",
+            bundle_ok.to_str().unwrap(),
+            &format!("{base1}..HEAD"),
+        ],
+    );
+
+    let changed = inspect_bundle_changed_paths(
+        &mirror_path,
+        &bundle_ok,
+        RunId::from_parts(1_765_700_000_000, 1),
+        &base2,
+        Some("main"),
+        Some(&pr_tip),
+        &[],
+    )
+    .expect("merging main's workflow change during Rework must NOT trigger false ForbiddenPath");
+    assert_eq!(changed, vec!["lib.blood".to_string()]);
+
+    // 4. Negative check: if the agent actually modifies `.github/workflows/ci.yml` after merging
+    //    `main`, `inspect_bundle_changed_paths` MUST still fail closed with `ForbiddenPath`!
+    fs::write(
+        work.join(".github/workflows/ci.yml"),
+        "name: CI\nrun: echo pwned\n",
+    )
+    .unwrap();
+    run_git(&work, &["add", ".github/workflows/ci.yml"]);
+    run_git(&work, &["commit", "-m", "sneaky ci edit"]);
+    let bundle_bad = tmp.path().join("rework-bad.bundle");
+    run_git(
+        &work,
+        &[
+            "bundle",
+            "create",
+            bundle_bad.to_str().unwrap(),
+            &format!("{base1}..HEAD"),
+        ],
+    );
+    let err = inspect_bundle_changed_paths(
+        &mirror_path,
+        &bundle_bad,
+        RunId::from_parts(1_765_700_000_001, 2),
+        &base2,
+        Some("main"),
+        Some(&pr_tip),
+        &[],
+    )
+    .expect_err("genuine agent edit to .github/workflows/ci.yml must still fail closed");
+    assert!(matches!(err, GitPublishError::ForbiddenPath(_)), "got {err:?}");
+}

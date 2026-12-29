@@ -982,11 +982,37 @@ impl AutonomousMergeExecutor for LiveAutonomousMergeExecutor {
                                     });
                                 }
                                 Err(err) => {
+                                    let err_str = err.to_string();
+                                    let lower = err_str.to_ascii_lowercase();
+                                    let is_transient_net = lower.contains("unable to access")
+                                        || lower.contains("timed out")
+                                        || lower.contains("could not resolve")
+                                        || lower.contains("connection reset")
+                                        || lower.contains("early eof")
+                                        || lower.contains("502")
+                                        || lower.contains("503")
+                                        || lower.contains("504");
+                                    if is_transient_net {
+                                        tracing::warn!(
+                                            owner = %input.owner,
+                                            repo = %input.repo,
+                                            pr_number = input.pr_number,
+                                            error = %err_str,
+                                            "clean host squash hit transient network error; retrying via Temporal (Fix #63c)"
+                                        );
+                                        return Err(ActivityError::Application(Box::new(
+                                            ApplicationFailure::builder(format!(
+                                                "transient network error during clean host squash: {err_str}"
+                                            ))
+                                            .type_name(FaultCode::NetworkBlip.as_str().to_string())
+                                            .build(),
+                                        )));
+                                    }
                                     tracing::warn!(
                                         owner = %input.owner,
                                         repo = %input.repo,
                                         pr_number = input.pr_number,
-                                        error = %err,
+                                        error = %err_str,
                                         "clean host squash failed; falling back to Rework"
                                     );
                                     return Ok(ExecuteAutonomousMergeOutput {
@@ -994,7 +1020,7 @@ impl AutonomousMergeExecutor for LiveAutonomousMergeExecutor {
                                         disposition: AutonomousMergeDisposition::MergeConflict {
                                             base_branch: pr.base_ref,
                                             base_sha: pr.base_sha,
-                                            detail: format!("host squash error: {err}"),
+                                            detail: format!("host squash error: {err_str}"),
                                         },
                                         pinned_comment_id: None,
                                     });

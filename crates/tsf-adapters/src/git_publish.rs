@@ -220,7 +220,14 @@ fn validate_staged_diff_and_tree(
     staging_ref: &str,
     immutable_globs: &[String],
 ) -> Result<Vec<String>, GitPublishError> {
-    let merged_newer_base = effective_base_sha != base_sha;
+    // Fix #63b: Also treat `staging_ref` as having merged/rebased onto a newer `effective_base_sha`
+    // whenever `effective_base_sha` is NOT an ancestor of `commit_walk_base` (e.g. a maintainer
+    // landed `.github/workflows/ci.yml` on `main` after the PR branched, and Rework merged
+    // `origin/main` into the PR branch). Diffing `commit_walk_base..staging_ref` in that case
+    // would falsely blame the agent for base-branch workflow changes (`ForbiddenPath`).
+    let merged_newer_base = effective_base_sha != base_sha
+        || (commit_walk_base != effective_base_sha
+            && !is_ancestor_in_git_dir(mirror_path, effective_base_sha, commit_walk_base));
     let policy_diff_base = if merged_newer_base {
         effective_base_sha
     } else {

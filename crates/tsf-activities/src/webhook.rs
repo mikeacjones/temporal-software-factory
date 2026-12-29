@@ -490,6 +490,19 @@ pub trait BlockerDependencyResolver: Send + Sync {
         repo: &'a str,
         blocker_issue_number: u64,
     ) -> Pin<Box<dyn Future<Output = Result<Vec<ResolvedBlockedDependent>, String>> + Send + 'a>>;
+
+    /// If `closed_issue_number` is a decomposed child (`<!-- tsf-decompose: parent=P ... -->`)
+    /// whose parent `#P` is still open with `tsf:decompose` and every sub-issue of `#P` is now
+    /// closed, post a summary comment and close `#P` as completed (Fix #63a).
+    fn maybe_close_completed_decompose_parent<'a>(
+        &'a self,
+        _owner: &'a str,
+        _repo: &'a str,
+        _closed_issue_number: u64,
+        _closed_issue_body: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<u64>, String>> + Send + 'a>> {
+        Box::pin(async { Ok(None) })
+    }
 }
 
 /// Live GitHub-backed reverse-dependency resolver querying `/dependencies/blocking` and
@@ -539,6 +552,78 @@ impl BlockerDependencyResolver for LiveBlockerDependencyResolver {
                 });
             }
             Ok(out)
+        })
+    }
+
+    fn maybe_close_completed_decompose_parent<'a>(
+        &'a self,
+        owner: &'a str,
+        repo: &'a str,
+        closed_issue_number: u64,
+        closed_issue_body: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<u64>, String>> + Send + 'a>> {
+        Box::pin(async move {
+            let owned_body;
+            let body_ref = if closed_issue_body.trim().is_empty() {
+                owned_body = self
+                    .github
+                    .get_issue(owner, repo, closed_issue_number)
+                    .await
+                    .map(|d| d.body)
+                    .unwrap_or_default();
+                owned_body.as_str()
+            } else {
+                closed_issue_body
+            };
+            let Some(marker) = tsf_policy::decompose::parse_decompose_marker(body_ref) else {
+                return Ok(None);
+            };
+            let parent_num = marker.parent_issue_number;
+            if parent_num == 0 || parent_num == closed_issue_number {
+                return Ok(None);
+            }
+
+            let parent = self
+                .github
+                .get_issue(owner, repo, parent_num)
+                .await
+                .map_err(|e| format!("get_issue(#{parent_num}): {e}"))?;
+            if !parent.state.eq_ignore_ascii_case("open")
+                || !parent.labels.iter().any(|l| l == "tsf:decompose")
+            {
+                return Ok(None);
+            }
+
+            let subs = self
+                .github
+                .list_sub_issues(owner, repo, parent_num)
+                .await
+                .map_err(|e| format!("list_sub_issues(#{parent_num}): {e}"))?;
+            if subs.is_empty()
+                || !subs
+                    .iter()
+                    .all(|s| s.state.eq_ignore_ascii_case("closed") || s.number == closed_issue_number)
+            {
+                return Ok(None);
+            }
+
+            let _ = self
+                .github
+                .create_issue_comment(
+                    owner,
+                    repo,
+                    parent_num,
+                    &format!(
+                        "All {} decomposed sub-issue(s) have closed (final child #{closed_issue_number}); closing parent epic #{parent_num} automatically.",
+                        subs.len()
+                    ),
+                )
+                .await;
+            self.github
+                .close_issue(owner, repo, parent_num)
+                .await
+                .map_err(|e| format!("close_issue(#{parent_num}): {e}"))?;
+            Ok(Some(parent_num))
         })
     }
 }
@@ -2411,6 +2496,48 @@ impl WebhookProcessor {
                                 workflow_id,
                                 message: format!("reverse-dependency lookup failed: {err_msg}"),
                             });
+                        }
+                    }
+
+                    // Fix #63a: When the last decomposed sub-issue of an open `tsf:decompose`
+                    // parent epic closes as `completed`, automatically close the parent epic so
+                    // GitHub's resulting `issues.closed` webhook wakes downstream blocked epics
+                    // and cross-epic dependents without manual intervention.
+                    if reason == BlockerCloseReason::Completed {
+                        let closed_body = delivery
+                            .payload
+                            .get("issue")
+                            .and_then(|i| i.get("body"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        match resolver
+                            .maybe_close_completed_decompose_parent(
+                                &dep_owner,
+                                &dep_repo,
+                                blocker_num,
+                                closed_body,
+                            )
+                            .await
+                        {
+                            Ok(Some(parent_num)) => {
+                                tracing::info!(
+                                    owner = %dep_owner,
+                                    repo = %dep_repo,
+                                    child_issue = blocker_num,
+                                    parent_epic = parent_num,
+                                    "auto-closed completed tsf:decompose parent epic"
+                                );
+                            }
+                            Ok(None) => {}
+                            Err(err) => {
+                                tracing::warn!(
+                                    owner = %dep_owner,
+                                    repo = %dep_repo,
+                                    child_issue = blocker_num,
+                                    error = %err,
+                                    "failed checking/closing completed tsf:decompose parent epic"
+                                );
+                            }
                         }
                     }
                 }
