@@ -273,6 +273,7 @@ fn executed_test_count_parser_and_stage1_evaluator_enforce_change_kind_red_on_ba
         },
         rework_mode: Default::default(),
         accumulated_invariants: Vec::new(),
+        structural_drift: None,
         prior_attempts: Vec::new(),
         discoveries: Vec::new(),
     });

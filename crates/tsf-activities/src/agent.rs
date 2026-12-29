@@ -1762,7 +1762,8 @@ impl RunnerAgentRunExecutor {
             let should_boot_simulators = match input.role {
                 AgentTaskRole::AutomatedReview
                 | AgentTaskRole::JudgementCallArbiter
-                | AgentTaskRole::DecisionArbiter => false,
+                | AgentTaskRole::DecisionArbiter
+                | AgentTaskRole::DesignStepBack => false,
                 AgentTaskRole::AdversarialVerify => {
                     input.broker_context.stage2_ui_grant
                         == Stage2UiRuntimeToolGrant::SimulatorReadOnly

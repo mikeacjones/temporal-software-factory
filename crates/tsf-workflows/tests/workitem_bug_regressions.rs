@@ -426,6 +426,7 @@ impl ScriptedRegressionActivities {
             verification_contract: vc,
             thrash_detected: false,
             included_invariants: 0,
+            structural_drift: None,
         })
     }
 

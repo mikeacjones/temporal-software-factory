@@ -372,6 +372,7 @@ impl ScriptedAdvActivities {
             verification_contract: contract,
             thrash_detected: false,
             included_invariants: 0,
+            structural_drift: None,
         })
     }
 

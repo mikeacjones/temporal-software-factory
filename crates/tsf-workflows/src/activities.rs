@@ -1114,6 +1114,8 @@ pub struct FetchReworkContextOutput {
     pub thrash_detected: bool,
     #[serde(default)]
     pub included_invariants: usize,
+    #[serde(default)]
+    pub structural_drift: Option<tsf_policy::rework::StructuralDriftTelemetry>,
 }
 
 /// Activity contract executed on disposable Runner workers (`runner-linux`, `runner-macos`).

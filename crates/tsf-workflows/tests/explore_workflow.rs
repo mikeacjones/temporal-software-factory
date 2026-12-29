@@ -351,6 +351,7 @@ impl ScriptedExploreActivities {
             verification_contract: resolved.map(|c| c.contract),
             thrash_detected: false,
             included_invariants: 0,
+            structural_drift: None,
         })
     }
 

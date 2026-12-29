@@ -9,6 +9,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::contract::{
@@ -29,6 +30,480 @@ pub const MAX_PRIOR_ATTEMPT_ROLLUPS: usize = 3;
 
 /// Maximum number of accumulated Stage-2 invariants injected into a `Rework` Run (ADR-0027).
 pub const MAX_ACCUMULATED_INVARIANTS: usize = 8;
+
+/// Mandatory in-context pre-commit deepen & simplify directive injected into `Implement` and
+/// `Rework` system prompts so shallow wrappers and epicycles are cleaned up while full design
+/// context is warm, eliminating redundant cold `Simplify` container round-trips (ADR-0029).
+pub const IN_CONTEXT_SIMPLIFY_DIRECTIVE: &str = "Before your final `git commit` and `submit_proposal`, perform a brief in-context `codebase-design` deepen & simplify pass over `git diff`: collapse shallow pass-through wrappers, delete dead bookkeeping/flags, split overly wide or multi-concern files along clean module boundaries, ensure every added internal struct/enum genuinely earns its keep, and re-run targeted checks.";
+
+/// Per-file git-derived structural drift metrics comparing initial `Implement` (commit 1)
+/// against `head_sha` across rework commits (ADR-0029).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileDriftMetrics {
+    pub path: String,
+    pub initial_lines: u32,
+    pub current_lines: u32,
+    pub cumulative_rework_churn: u32,
+    pub initial_type_defs: u32,
+    pub current_type_defs: u32,
+    pub is_test_file: bool,
+    /// `current_lines * 100 / initial_lines.max(1)` (e.g. `257` = `2.57x`).
+    pub growth_factor_x100: u32,
+    /// `cumulative_rework_churn * 100 / initial_lines.max(1)` (e.g. `330` = `3.30x`).
+    pub churn_ratio_x100: u32,
+}
+
+impl FileDriftMetrics {
+    pub fn net_new_types(&self) -> i32 {
+        (self.current_type_defs as i64 - self.initial_type_defs as i64)
+            .clamp(i32::MIN as i64, i32::MAX as i64) as i32
+    }
+}
+
+/// Branch-wide git-derived structural drift telemetry computed deterministically without LLM
+/// tokens (ADR-0029).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StructuralDriftTelemetry {
+    pub commit_count: u32,
+    pub rework_commit_count: u32,
+    #[serde(default)]
+    pub files: Vec<FileDriftMetrics>,
+    pub max_source_growth_x100: u32,
+    pub max_source_churn_x100: u32,
+    pub max_test_growth_x100: u32,
+    pub total_net_new_source_types: i32,
+    /// `true` when git history exhibits structural epicycle / bloat signals:
+    /// source file grew `>= 1.80x` from initial `Implement`, rework churn ratio `>= 2.00x`,
+    /// or `>= 5` net-new internal type definitions were added solely during rework passes.
+    pub drift_warning: bool,
+    pub summary: String,
+}
+
+/// Count top-level type/service/trait/class declarations in a source file across common
+/// languages (Blood, Rust, Zig, Swift, TypeScript, Go) to detect state-surface proliferation
+/// during rework (ADR-0029).
+pub fn count_type_definitions(source: &str) -> u32 {
+    let mut count = 0u32;
+    for line in source.lines() {
+        let t = line.trim_start();
+        if t.starts_with("//") || t.starts_with('#') || t.starts_with("/*") || t.starts_with('*') {
+            continue;
+        }
+        let rest = t
+            .strip_prefix("pub(crate) ")
+            .or_else(|| t.strip_prefix("pub(super) "))
+            .or_else(|| t.strip_prefix("public "))
+            .or_else(|| t.strip_prefix("private "))
+            .or_else(|| t.strip_prefix("internal "))
+            .or_else(|| t.strip_prefix("export "))
+            .or_else(|| t.strip_prefix("pub "))
+            .or_else(|| t.strip_prefix("priv "))
+            .unwrap_or(t);
+        if rest.starts_with("struct ")
+            || rest.starts_with("enum ")
+            || rest.starts_with("service ")
+            || rest.starts_with("trait ")
+            || rest.starts_with("protocol ")
+            || rest.starts_with("class ")
+            || rest.starts_with("interface ")
+            || rest.starts_with("actor ")
+            || (rest.starts_with("type ")
+                && (rest.contains(" struct ") || rest.contains(" interface ")))
+            || (rest.starts_with("const ")
+                && (rest.contains("= struct") || rest.contains("= enum")))
+        {
+            count = count.saturating_add(1);
+        }
+    }
+    count
+}
+
+fn is_probable_test_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    lower.contains("_tests.")
+        || lower.contains("_test.")
+        || lower.contains(".test.")
+        || lower.contains("_spec.")
+        || lower.contains("/tests/")
+        || lower.starts_with("tests/")
+        || lower.ends_with("-test.sh")
+}
+
+/// Pure deterministic structural drift calculator from commit-1 snapshots, head snapshots,
+/// and per-file cumulative rework line churn (`additions + deletions` across rework commits).
+pub fn compute_structural_drift(
+    commit_count: u32,
+    initial_files: &BTreeMap<String, (u32, u32)>,
+    current_files: &BTreeMap<String, (u32, u32)>,
+    rework_churn_by_file: &BTreeMap<String, u32>,
+) -> StructuralDriftTelemetry {
+    let rework_commit_count = commit_count.saturating_sub(1);
+    let mut all_paths: BTreeSet<&str> = BTreeSet::new();
+    for k in initial_files.keys() {
+        all_paths.insert(k.as_str());
+    }
+    for k in current_files.keys() {
+        all_paths.insert(k.as_str());
+    }
+
+    let mut files = Vec::new();
+    let mut max_source_growth_x100 = 100u32;
+    let mut max_source_churn_x100 = 0u32;
+    let mut max_test_growth_x100 = 100u32;
+    let mut total_net_new_source_types = 0i32;
+
+    for path in all_paths {
+        let (init_lines, init_types) = initial_files.get(path).copied().unwrap_or((0, 0));
+        let (curr_lines, curr_types) = current_files.get(path).copied().unwrap_or((0, 0));
+        let churn = rework_churn_by_file.get(path).copied().unwrap_or(0);
+        if init_lines == 0 && curr_lines == 0 && churn == 0 {
+            continue;
+        }
+        let denom = init_lines.max(1);
+        let growth_factor_x100 = if init_lines == 0 {
+            100
+        } else {
+            ((u64::from(curr_lines) * 100) / u64::from(denom)).min(u64::from(u32::MAX)) as u32
+        };
+        let churn_ratio_x100 =
+            ((u64::from(churn) * 100) / u64::from(denom)).min(u64::from(u32::MAX)) as u32;
+        let is_test = is_probable_test_path(path);
+        let entry = FileDriftMetrics {
+            path: path.to_string(),
+            initial_lines: init_lines,
+            current_lines: curr_lines,
+            cumulative_rework_churn: churn,
+            initial_type_defs: init_types,
+            current_type_defs: curr_types,
+            is_test_file: is_test,
+            growth_factor_x100,
+            churn_ratio_x100,
+        };
+        if is_test {
+            if init_lines >= 50 {
+                max_test_growth_x100 = max_test_growth_x100.max(growth_factor_x100);
+            }
+        } else {
+            if init_lines >= 50 {
+                max_source_growth_x100 = max_source_growth_x100.max(growth_factor_x100);
+                max_source_churn_x100 = max_source_churn_x100.max(churn_ratio_x100);
+            }
+            if rework_commit_count > 0 {
+                total_net_new_source_types =
+                    total_net_new_source_types.saturating_add(entry.net_new_types());
+            }
+        }
+        files.push(entry);
+    }
+
+    // Sort highest-churn / largest files first and bound to top 12 for prompt compactness.
+    files.sort_by(|a, b| {
+        b.cumulative_rework_churn
+            .cmp(&a.cumulative_rework_churn)
+            .then_with(|| b.current_lines.cmp(&a.current_lines))
+            .then_with(|| a.path.cmp(&b.path))
+    });
+    files.truncate(12);
+
+    let drift_warning = rework_commit_count >= 2
+        && (max_source_growth_x100 >= 180
+            || max_source_churn_x100 >= 200
+            || total_net_new_source_types >= 5
+            || max_test_growth_x100 >= 250);
+
+    let summary = format!(
+        "commits={commit_count} (rework={rework_commit_count}), max_source_growth={:.2}x, max_source_churn={:.2}x, max_test_growth={:.2}x, net_new_source_types={:+}, drift_warning={drift_warning}",
+        f64::from(max_source_growth_x100) / 100.0,
+        f64::from(max_source_churn_x100) / 100.0,
+        f64::from(max_test_growth_x100) / 100.0,
+        total_net_new_source_types
+    );
+
+    StructuralDriftTelemetry {
+        commit_count,
+        rework_commit_count,
+        files,
+        max_source_growth_x100,
+        max_source_churn_x100,
+        max_test_growth_x100,
+        total_net_new_source_types,
+        drift_warning,
+        summary,
+    }
+}
+
+/// Render [`StructuralDriftTelemetry`] as a concise markdown table for `DesignStepBack` and
+/// `Rework` prompts (ADR-0029).
+pub fn render_structural_drift_markdown(drift: &StructuralDriftTelemetry) -> String {
+    if drift.files.is_empty() && drift.rework_commit_count == 0 {
+        return String::new();
+    }
+    let mut out = String::new();
+    out.push_str("## Structural Drift & Epicycle Telemetry (Commit 1 -> HEAD)\n\n");
+    let _ = writeln!(&mut out, "- **Summary**: `{}`", drift.summary);
+    if drift.drift_warning {
+        out.push_str(
+            "- **WARNING**: Rework history exhibits structural drift / epicycle proliferation (`>= 1.8x` source growth, `>= 2.0x` churn ratio, `>= 5` net-new internal types during rework, or `>= 2.5x` test bloat). Strongly consider ripping out speculative workaround state and deepening the abstraction rather than adding another narrow patch.\n",
+        );
+    }
+    if !drift.files.is_empty() {
+        out.push_str(
+            "\n| File | Role | Commit 1 LOC | HEAD LOC | Growth | Rework Churn | Net New Types |\n\
+             | --- | --- | ---: | ---: | ---: | ---: | ---: |\n",
+        );
+        for f in drift.files.iter().take(8) {
+            let role = if f.is_test_file { "test" } else { "source" };
+            let _ = writeln!(
+                &mut out,
+                "| `{}` | {} | {} | {} | {:.2}x | {} ({:.2}x) | {:+} |",
+                f.path,
+                role,
+                f.initial_lines,
+                f.current_lines,
+                f64::from(f.growth_factor_x100) / 100.0,
+                f.cumulative_rework_churn,
+                f64::from(f.churn_ratio_x100) / 100.0,
+                f.net_new_types()
+            );
+        }
+    }
+    out.push('\n');
+    out
+}
+
+/// Decisive architectural action emitted by `AgentTaskRole::DesignStepBack` (ADR-0029).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum DesignStepBackAction {
+    /// Architecture is sound; failure is a localized real bug -> targeted `Rework`.
+    TargetedPatch,
+    /// Failure stems from a shallow seam or epicycle state machine -> escalated `Rework`
+    /// that deletes speculative workaround state and replaces it with a deeper abstraction.
+    StructuralPivot,
+    /// ONLY permitted when `AutomatedReview` has 0 blocking defects and the Stage-2
+    /// `AdversarialVerify` counterexample is an unrealistic internal-state permutation
+    /// outside realistic public-API use -> unblock merge & optionally file `tsf:intake` follow-up.
+    DeferAsFollowUp,
+    /// Ticket itself is fundamentally over-scoped for a single PR -> halt rework cleanly
+    /// with a structured slicing brief so it can be decomposed cleanly.
+    ReSliceTicket,
+}
+
+impl DesignStepBackAction {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::TargetedPatch => "targeted_patch",
+            Self::StructuralPivot => "structural_pivot",
+            Self::DeferAsFollowUp => "defer_as_follow_up",
+            Self::ReSliceTicket => "re_slice_ticket",
+        }
+    }
+}
+
+/// Structured proposal submitted via `submit_proposal` by `AgentTaskRole::DesignStepBack`
+/// (ADR-0029).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct DesignStepBackVerdictProposal {
+    pub action: DesignStepBackAction,
+    /// Concise architectural rationale explaining why this action was chosen.
+    pub rationale: String,
+    /// Crisp diagnosis / execution brief passed to `Rework` (required for `targeted_patch`
+    /// and `structural_pivot`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_cause_brief: Option<String>,
+    /// Specific epicycle structs, flags, or speculative workaround helpers to DELETE during a
+    /// `structural_pivot`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rip_out_targets: Vec<String>,
+    /// Clean, deep replacement seam/invariant (required for `structural_pivot`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replacement_architecture: Option<String>,
+    /// Optional follow-up ticket title when `action == defer_as_follow_up`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub follow_up_title: Option<String>,
+    /// Optional follow-up ticket markdown body when `action == defer_as_follow_up`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub follow_up_body_md: Option<String>,
+    /// Concrete vertical slicing brief (required when `action == re_slice_ticket`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reslice_guidance: Option<String>,
+}
+
+impl DesignStepBackVerdictProposal {
+    pub fn validate(&self) -> Result<(), Vec<String>> {
+        let mut errs = Vec::new();
+        if self.rationale.trim().is_empty() {
+            errs.push("DesignStepBackVerdict.rationale must not be empty".into());
+        }
+        match self.action {
+            DesignStepBackAction::TargetedPatch => {
+                if self
+                    .root_cause_brief
+                    .as_deref()
+                    .map(str::trim)
+                    .unwrap_or("")
+                    .is_empty()
+                {
+                    errs.push(
+                        "DesignStepBackVerdict.root_cause_brief is required when action=targeted_patch"
+                            .into(),
+                    );
+                }
+            }
+            DesignStepBackAction::StructuralPivot => {
+                if self
+                    .replacement_architecture
+                    .as_deref()
+                    .map(str::trim)
+                    .unwrap_or("")
+                    .is_empty()
+                {
+                    errs.push(
+                        "DesignStepBackVerdict.replacement_architecture is required when action=structural_pivot"
+                            .into(),
+                    );
+                }
+            }
+            DesignStepBackAction::DeferAsFollowUp => {}
+            DesignStepBackAction::ReSliceTicket => {
+                if self
+                    .reslice_guidance
+                    .as_deref()
+                    .map(str::trim)
+                    .unwrap_or("")
+                    .is_empty()
+                {
+                    errs.push(
+                        "DesignStepBackVerdict.reslice_guidance is required when action=re_slice_ticket"
+                            .into(),
+                    );
+                }
+            }
+        }
+        if errs.is_empty() {
+            Ok(())
+        } else {
+            Err(errs)
+        }
+    }
+}
+
+/// Pure deterministic policy guardrail for [`DesignStepBackVerdictProposal`]:
+/// `DeferAsFollowUp` is ONLY honored when the trigger is `AdversarialFailed` AND
+/// `automated_review_clean == true`. Otherwise it is deterministically downgraded to
+/// `TargetedPatch` so the agent can never bypass a failing `AutomatedReview` or non-adversarial
+/// failure (ADR-0029).
+pub fn enforce_design_step_back_guardrails(
+    verdict: &DesignStepBackVerdictProposal,
+    is_adversarial_trigger: bool,
+    automated_review_clean: bool,
+) -> (DesignStepBackAction, Option<String>) {
+    if verdict.action == DesignStepBackAction::DeferAsFollowUp
+        && (!is_adversarial_trigger || !automated_review_clean)
+    {
+        return (
+            DesignStepBackAction::TargetedPatch,
+            Some(
+                "Policy guardrail downgraded `defer_as_follow_up` -> `targeted_patch` because `AutomatedReview` is not clean or the failure is not a Stage-2 adversarial probe."
+                    .into(),
+            ),
+        );
+    }
+    (verdict.action, None)
+}
+
+/// Render [`DesignStepBackVerdictProposal`] into an explicit directive injected at the top of
+/// the subsequent `Rework` prompt (ADR-0029).
+pub fn render_design_step_back_guidance(
+    effective_action: DesignStepBackAction,
+    verdict: &DesignStepBackVerdictProposal,
+    guardrail_note: Option<&str>,
+) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        &mut out,
+        "## Design Step-Back Architectural Directive (`{}`)\n",
+        effective_action.as_str()
+    );
+    if let Some(note) = guardrail_note {
+        let _ = writeln!(&mut out, "> **Guardrail Note**: {note}\n");
+    }
+    let _ = writeln!(&mut out, "**Rationale**: {}\n", verdict.rationale.trim());
+    if let Some(brief) = verdict
+        .root_cause_brief
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let _ = writeln!(&mut out, "**Root-Cause Brief**:\n{brief}\n");
+    }
+    if effective_action == DesignStepBackAction::StructuralPivot {
+        out.push_str(
+            "**MANDATORY STRUCTURAL PIVOT (NO INCREMENTAL BANDAIDS)**: Do NOT bolt on another flag, map, or speculative rollback layer. Execute the architectural simplification below:\n\n",
+        );
+        if !verdict.rip_out_targets.is_empty() {
+            out.push_str("**Rip Out / Delete**:\n");
+            for item in &verdict.rip_out_targets {
+                let _ = writeln!(&mut out, "- `{}`", item.trim());
+            }
+            out.push('\n');
+        }
+        if let Some(repl) = verdict
+            .replacement_architecture
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let _ = writeln!(&mut out, "**Replacement Deep-Module Architecture**:\n{repl}\n");
+        }
+    }
+    out
+}
+
+/// Build the fast read-only `(system_prompt, user_prompt)` pair for
+/// `AgentTaskRole::DesignStepBack` (ADR-0029).
+#[allow(clippy::too_many_arguments)]
+pub fn build_design_step_back_prompts(
+    owner: &str,
+    repo: &str,
+    pr_number: u64,
+    pr_title: &str,
+    head_branch: &str,
+    head_sha: &str,
+    base_branch: &str,
+    base_sha: &str,
+    is_adversarial_trigger: bool,
+    automated_review_clean: bool,
+    rework_context_md: &str,
+) -> (String, String) {
+    let defer_clause = if is_adversarial_trigger && automated_review_clean {
+        "- `action = \"defer_as_follow_up\"`: ONLY if `AutomatedReview` is already clean (0 blocking defects), the Stage-2 adversarial counterexample does NOT expose any security, safety, panic, data-corruption, or documented public-contract bug, and instead constructs an unrealistic/contrived internal-state permutation. Provide optional `follow_up_title` and `follow_up_body_md` so the factory records a `tsf:intake` follow-up and unblocks merge."
+    } else {
+        "- `action = \"defer_as_follow_up\"`: NOT ELIGIBLE on this turn (`AutomatedReview` is not clean or trigger is not a standalone Stage-2 adversarial probe; choosing it will be downgraded to `targeted_patch`)."
+    };
+
+    let system_prompt = format!(
+        "You are the fast, read-only Architectural Design Step-Back Reviewer (`design_step_back`, ADR-0029) for {owner}/{repo} PR #{pr_number} (`{head_branch}` at `{head_sha}`, base `{base_branch}` at `{base_sha}`). \
+Before launching another heavy coding Rework container, step back and evaluate whether this Stage-2 failure is a localized bug OR a symptom of a shallow seam, speculative epicycle state machine, or over-scoped ticket. \
+Read /run/context/workitem.md (including Structural Drift Telemetry, Active Failure Packet, and Accumulated Stage-2 Invariants), inspect the relevant source files read-only, and apply `codebase-design` (deep modules vs shallow seams/epicycles). \
+Do NOT edit files or run long build/test suites — this is a fast architectural triage turn. \
+Submit `submit_proposal(DesignStepBackVerdict)` choosing ONE decisive action:\n\
+- `action = \"targeted_patch\"`: The architecture is clean and deep; the failure is a genuine, localized bug in a real caller path. Provide a crisp `root_cause_brief` so Rework fixes it directly without adding unnecessary state.\n\
+- `action = \"structural_pivot\"`: The PR is accumulating epicycles, speculative workaround structs, or high rework churn on a shallow/leaky seam. List concrete `rip_out_targets` to delete and provide `replacement_architecture` describing the simpler, deeper invariant/module boundary that eliminates the whole bug class.\n\
+{defer_clause}\n\
+- `action = \"re_slice_ticket\"`: The ticket itself is fundamentally over-scoped for a single PR and should be split into smaller vertical slices. Provide concrete `reslice_guidance`."
+    );
+
+    let user_prompt = format!(
+        "Design Step-Back Triage for PR #{pr_number}: {pr_title}\n\n\
+         - **Trigger is Stage-2 AdversarialFailed**: `{is_adversarial_trigger}`\n\
+         - **AutomatedReview clean (0 blocking)**: `{automated_review_clean}`\n\n\
+         Full rework context, structural drift telemetry, and active failure packet:\n\n\
+         {rework_context_md}"
+    );
+
+    (system_prompt, user_prompt)
+}
 
 /// Rework execution mode controlling prompt framing and frontier model escalation (ADR-0027).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -404,6 +879,8 @@ pub struct ReworkPromptInput {
     #[serde(default)]
     pub accumulated_invariants: Vec<AccumulatedInvariantEntry>,
     #[serde(default)]
+    pub structural_drift: Option<StructuralDriftTelemetry>,
+    #[serde(default)]
     pub prior_attempts: Vec<PriorAttemptRollup>,
     #[serde(default)]
     pub discoveries: Vec<PromptDiscoveryInput>,
@@ -509,7 +986,12 @@ pub fn build_rework_prompt_packet(input: &ReworkPromptInput) -> ReworkPromptPack
         invariants_section.push('\n');
     }
 
-    // 2c. Format Architectural Escalation / Final Autonomous Arbiter directive when active.
+    // 2c. Format Structural Drift Telemetry (ADR-0029) and Architectural Escalation directive.
+    let drift_section = input
+        .structural_drift
+        .as_ref()
+        .map(render_structural_drift_markdown)
+        .unwrap_or_default();
     let escalation_section = render_escalation_directive(input.rework_mode, thrash_summary.as_ref());
 
     // 3. Format STRICTLY the single active failure packet.
@@ -617,6 +1099,10 @@ pub fn build_rework_prompt_packet(input: &ReworkPromptInput) -> ReworkPromptPack
     // prior-attempt rollups, and bounded discoveries so an oversized ticket body can never
     // truncate the active failure instructions or invariant ledger!
     let mut trailer = String::new();
+    if !drift_section.is_empty() {
+        trailer.push('\n');
+        trailer.push_str(&drift_section);
+    }
     if !escalation_section.is_empty() {
         trailer.push('\n');
         trailer.push_str(&escalation_section);

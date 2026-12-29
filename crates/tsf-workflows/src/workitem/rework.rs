@@ -11,22 +11,32 @@
 use std::time::Duration;
 
 use temporalio_workflow::{ActivityOptions, WorkflowContext, WorkflowResult};
+use tsf_policy::adversarial::{ADVERSARIAL_VERIFY_CHECK_NAME, Stage2UiRuntimeToolGrant};
 use tsf_policy::capacity::LeasePriority;
 use tsf_policy::config::AutonomyMode;
-use tsf_policy::fault::FaultCode;
+use tsf_policy::fault::{CheckRunConclusion, FaultCode};
 use tsf_policy::harness::{RoutingTier, preferred_cli_slot};
 use tsf_policy::implement::compute_issue_body_sha256;
 use tsf_policy::mcp::{AgentTaskRole, RunProposal};
+use tsf_policy::readiness::{
+    AutonomousMergeEligibilityInput, is_eligible_for_autonomous_squash_merge,
+};
 use tsf_policy::review::infer_coding_model_family;
-use tsf_policy::rework::ReworkMode;
+use tsf_policy::rework::{
+    DesignStepBackAction, IN_CONTEXT_SIMPLIFY_DIRECTIVE, ReworkMode,
+    build_design_step_back_prompts, enforce_design_step_back_guardrails,
+    render_design_step_back_guidance,
+};
 
 use crate::ORCHESTRATOR_TASK_QUEUE;
 use crate::activities::{
-    FetchReworkContextInput, FetchReworkContextOutput, ImplementEffectKind, OrchestratorActivities,
-    PublishImplementEffectsInput, ReworkTriggerSpec,
+    AdversarialEffectKind, FetchReworkContextInput, FetchReworkContextOutput, ImplementEffectKind,
+    OrchestratorActivities, PublishAdversarialEffectsInput, PublishImplementEffectsInput,
+    ReworkTriggerSpec,
 };
 use crate::run::{RunAgentTaskInput, pr_head_checkout_target};
 
+use super::adversarial::publish_adversarial_effects;
 use super::agent_lifecycle::{
     ActiveChildRun, ChildAgentResult, CodingRetryTarget, apply_published_companion_repos,
     execute_child_agent_run, handle_coding_agent_failure, handle_disallowed_coding_proposal,
@@ -34,7 +44,9 @@ use super::agent_lifecycle::{
 use super::implement::{
     handle_publish_implement_failure, publish_implement_effects, try_publish_implement_effects,
 };
-use super::{PendingCheck, PendingRework, WorkItemWorkflow, WorkItemWorkflowInput};
+use super::{
+    PendingAutonomousMerge, PendingCheck, PendingRework, WorkItemWorkflow, WorkItemWorkflowInput,
+};
 
 async fn fetch_rework_context(
     ctx: &mut WorkflowContext<WorkItemWorkflow>,
@@ -141,7 +153,7 @@ pub(crate) async fn run_rework_task(
     };
 
     let escalation_patch = ctx.patched(super::FIX_REWORK_ESCALATION_CONVERGENCE_PATCH);
-    let effective_mode = if !escalation_patch {
+    let mut effective_mode = if !escalation_patch {
         ReworkMode::Incremental
     } else {
         match pending.rework_mode {
@@ -160,68 +172,6 @@ pub(crate) async fn run_rework_task(
             }
         }
     };
-
-    let system_prompt = match effective_mode {
-        ReworkMode::Incremental => format!(
-            "You are executing the Rework Task for {}/{} PR #{} (`{}` at `{}`, base `{}` at `{}`). \
-Read /run/context/workitem.md (strictly the active failure packet, accumulated Stage-2 invariants, <= 3 prior-attempt rollups, and project discoveries), \
-read and apply the staged host engineering skills (`tdd`, `codebase-design`, `domain-modeling`, `diagnosing-bugs`, `pr`) as relevant to the rework, \
-and inspect failing check output via `get_check_log` when needed. {}{} \
-Verify your fix with fast targeted checks/tests inside the container and commit promptly — clean-room `tsf/check` automatically runs the full multi-profile verification matrix after push. \
-Never modify `.github/workflows/**` or empty `.tsf.toml` `[[checks]]`. \
-Finish by calling `submit_proposal(CodeChange)` (including `review_replies` for addressed review threads) \
-or `submit_proposal(NeedsClarification)` if requirements or merge conflicts are genuinely ambiguous.",
-            input.owner,
-            input.repo,
-            context.pr_number,
-            context.head_branch,
-            context.head_sha,
-            context.base_branch,
-            context.base_sha,
-            commit_rule,
-            base_ref_note
-        ),
-        ReworkMode::ArchitecturalEscalation => format!(
-            "You are executing an ESCALATED Architectural Redesign Rework Task (`rework_escalation`) for {}/{} PR #{} (`{}` at `{}`, base `{}` at `{}`). \
-Prior incremental patches failed to converge and caused whack-a-mole regressions under cold Stage-2 verification. \
-Read /run/context/workitem.md carefully — especially BOTH the Active Failure Packet AND every item in `Accumulated Stage-2 Invariants (Do Not Regress)` — as ONE unified specification. \
-Do NOT bolt on another special-case flag or narrow heuristic; step back, identify the underlying state-machine/data-model flaw, and refactor that subsystem cleanly from first principles so ALL accumulated invariants hold simultaneously by construction. \
-Apply the staged host engineering skills (`diagnosing-bugs`, `codebase-design`, `tdd`, `domain-modeling`). {}{} \
-Verify every accumulated counterexample and targeted check inside the container before committing. \
-Finish by calling `submit_proposal(CodeChange)` (or `submit_proposal(NeedsClarification)` ONLY if the ticket specification itself contains an unresolvable human product contradiction).",
-            input.owner,
-            input.repo,
-            context.pr_number,
-            context.head_branch,
-            context.head_sha,
-            context.base_branch,
-            context.base_sha,
-            commit_rule,
-            base_ref_note
-        ),
-        ReworkMode::FinalArbiter => format!(
-            "You are executing the FINAL AUTONOMOUS ARBITER Rework Task (`rework_escalation`) for {}/{} PR #{} (`{}` at `{}`, base `{}` at `{}`). \
-This is the final frontier escalation pass before `PolicyStop:ReworkCapReached`. \
-Read /run/context/workitem.md carefully — treat the Active Failure Packet AND every item in `Accumulated Stage-2 Invariants (Do Not Regress)` as one joint formal specification. \
-Replace brittle ad-hoc patches or competing flags with a provably minimal, clean state model/invariant so ALL edge cases (replay, cancellation, timeouts, multi-future ordering) hold simultaneously without regression. \
-Apply the staged host engineering skills (`diagnosing-bugs`, `codebase-design`, `tdd`, `domain-modeling`). {}{} \
-Run targeted verification covering every accumulated counterexample inside the container before committing. \
-Finish by calling `submit_proposal(CodeChange)` (or `submit_proposal(NeedsClarification)` ONLY if the originating spec itself requires an unresolvable human product decision).",
-            input.owner,
-            input.repo,
-            context.pr_number,
-            context.head_branch,
-            context.head_sha,
-            context.base_branch,
-            context.base_sha,
-            commit_rule,
-            base_ref_note
-        ),
-    };
-    let user_prompt = format!(
-        "Rework PR #{}: {}\n\nActive failure packet staged at /run/context/workitem.md and inline below:\n\n{}",
-        context.pr_number, context.pr_title, context.prompt_packet_md
-    );
 
     let checkout_target = Some(pr_head_checkout_target(
         &input.owner,
@@ -243,6 +193,376 @@ Finish by calling `submit_proposal(CodeChange)` (or `submit_proposal(NeedsClarif
         ));
     }
 
+    // ADR-0029: Fast read-only Post-Adversarial Design Step-Back before launching a heavy
+    // coding Rework container. Evaluates git-derived StructuralDriftTelemetry + active Stage-2
+    // failures + Accumulated Invariant Ledger so structural/epicycle problems diverge early
+    // (`StructuralPivot` / `ReSliceTicket`) or defer synthetic internal probes (`DeferAsFollowUp`,
+    // strictly guarded by clean `AutomatedReview`) instead of blindly patching forward.
+    let mut effective_prompt_packet_md = context.prompt_packet_md.clone();
+    let is_adversarial_trigger =
+        matches!(pending.trigger, ReworkTriggerSpec::AdversarialFailed { .. });
+    let has_concurrent_review_findings = matches!(
+        &pending.trigger,
+        ReworkTriggerSpec::AdversarialFailed {
+            concurrent_review_findings,
+            ..
+        } if !concurrent_review_findings.is_empty()
+    );
+    let is_review_trigger =
+        matches!(pending.trigger, ReworkTriggerSpec::AutomatedReviewBlocking { .. });
+    let should_run_design_step_back = is_adversarial_trigger
+        || (is_review_trigger
+            && (context.thrash_detected
+                || context
+                    .structural_drift
+                    .as_ref()
+                    .is_some_and(|d| d.drift_warning)));
+    if should_run_design_step_back && ctx.patched(super::ADR_0029_DESIGN_STEP_BACK_PATCH) {
+        let (automated_review_clean, live_adv_key, contract_sha256, issue_body_sha256) =
+            ctx.state(|s| {
+                let rev_key = super::scoped_review_idempotency_key_with_host(
+                    None,
+                    None,
+                    None,
+                    &input.owner,
+                    &input.repo,
+                    context.pr_number,
+                    &context.head_sha,
+                );
+                let adv_key = super::scoped_adversarial_idempotency_key_with_host(
+                    None,
+                    None,
+                    None,
+                    &input.owner,
+                    &input.repo,
+                    context.pr_number,
+                    &context.head_sha,
+                );
+                let clean = !has_concurrent_review_findings
+                    && s.reviewed_keys.contains(&rev_key)
+                    && matches!(
+                        s.last_review_conclusion,
+                        Some(CheckRunConclusion::Success | CheckRunConclusion::Neutral)
+                    );
+                (
+                    clean,
+                    adv_key,
+                    s.contract_sha256.clone(),
+                    s.issue_body_sha256.clone(),
+                )
+            });
+
+        ctx.state_mut(|s| {
+            s.phase_label = "design_step_back".into();
+        });
+        let (step_sys, step_user) = build_design_step_back_prompts(
+            &input.owner,
+            &input.repo,
+            context.pr_number,
+            &context.pr_title,
+            &context.head_branch,
+            &context.head_sha,
+            &context.base_branch,
+            &context.base_sha,
+            is_adversarial_trigger,
+            automated_review_clean,
+            &context.prompt_packet_md,
+        );
+        let step_task = RunAgentTaskInput {
+            owner: input.owner.clone(),
+            repo: input.repo.clone(),
+            git_host: None,
+            role: AgentTaskRole::DesignStepBack,
+            tier: RoutingTier::Heavy,
+            base_sha: context.base_sha.clone(),
+            head_sha: Some(context.head_sha.clone()),
+            system_prompt: step_sys,
+            prompt: step_user,
+            context_markdown: Some(context.prompt_packet_md.clone()),
+            pool: input.default_pool,
+            timeout_minutes: Some(8),
+            extra_refspecs: extra_refspecs.clone(),
+            checkout_target: checkout_target.clone(),
+            immutable_globs: Vec::new(),
+            max_screenshots: None,
+            agy_in_flight: 0,
+            claude_in_flight: 0,
+            cli_slot: Some(preferred_cli_slot(RoutingTier::Heavy)),
+            broker_context: Box::new(context.broker_context.clone()),
+            priority: LeasePriority::P2,
+            max_project_workitems: input.max_project_workitems,
+            verification_contract: context.verification_contract.clone(),
+            contract_sha256: context.contract_sha256.clone(),
+            autonomy_mode: input.autonomy_mode,
+            resolved_plan: None,
+        };
+        match execute_child_agent_run(
+            ctx,
+            input,
+            step_task,
+            ActiveChildRun::Coding,
+            "workitem closed while DesignStepBack running",
+        )
+        .await?
+        {
+            ChildAgentResult::Cancelled => return Ok(()),
+            ChildAgentResult::Completed(step_out) => {
+                if ctx.state(|s| s.closed) {
+                    return Ok(());
+                }
+                if step_out.succeeded
+                    && let Some(RunProposal::DesignStepBackVerdict(verdict)) =
+                        step_out.proposal.clone()
+                {
+                    let (effective_action, guardrail_note) = enforce_design_step_back_guardrails(
+                        &verdict,
+                        is_adversarial_trigger,
+                        automated_review_clean,
+                    );
+                    match effective_action {
+                        DesignStepBackAction::TargetedPatch => {
+                            let guidance = render_design_step_back_guidance(
+                                effective_action,
+                                &verdict,
+                                guardrail_note.as_deref(),
+                            );
+                            effective_prompt_packet_md =
+                                format!("{guidance}\n{effective_prompt_packet_md}");
+                        }
+                        DesignStepBackAction::StructuralPivot => {
+                            if effective_mode == ReworkMode::Incremental {
+                                effective_mode = ReworkMode::ArchitecturalEscalation;
+                            }
+                            let guidance = render_design_step_back_guidance(
+                                effective_action,
+                                &verdict,
+                                guardrail_note.as_deref(),
+                            );
+                            effective_prompt_packet_md =
+                                format!("{guidance}\n{effective_prompt_packet_md}");
+                        }
+                        DesignStepBackAction::DeferAsFollowUp => {
+                            let short_head =
+                                &context.head_sha[..context.head_sha.len().min(12)];
+                            let follow_up_note = verdict
+                                .follow_up_title
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(|t| format!(" Recommended follow-up: `{t}`."))
+                                .unwrap_or_default();
+                            let summary = format!(
+                                "DesignStepBack (`ADR-0029`) verified `{ADVERSARIAL_VERIFY_CHECK_NAME}` counterexample on `{short_head}` is a non-blocking synthetic/internal permutation while `AutomatedReview` is clean: {}{follow_up_note}",
+                                verdict.rationale.trim()
+                            );
+                            publish_adversarial_effects(
+                                ctx,
+                                PublishAdversarialEffectsInput {
+                                    run_id: step_out.run_id,
+                                    workitem_id: input.workitem_id.clone(),
+                                    project_id: input.project_id.clone(),
+                                    owner: input.owner.clone(),
+                                    repo: input.repo.clone(),
+                                    git_host: None,
+                                    pr_number: context.pr_number,
+                                    issue_number: Some(effective_issue_number),
+                                    head_sha: context.head_sha.clone(),
+                                    base_sha: context.base_sha.clone(),
+                                    epoch_id,
+                                    pool: input.default_pool,
+                                    contract_sha256,
+                                    issue_body_sha256,
+                                    effect: AdversarialEffectKind::Stage2Outcome {
+                                        proposal: None,
+                                        ui_grant: Stage2UiRuntimeToolGrant::None,
+                                        harness: step_out.harness,
+                                        model: step_out.model.clone(),
+                                        duration_ms: step_out.duration_ms,
+                                        started_at_ms: step_out.started_at_ms,
+                                        finished_at_ms: step_out.finished_at_ms,
+                                        usage: step_out.usage,
+                                        conclusion: CheckRunConclusion::Success,
+                                        fault_code: None,
+                                        title: format!(
+                                            "{ADVERSARIAL_VERIFY_CHECK_NAME} accepted (DesignStepBack deferred)"
+                                        ),
+                                        summary: summary.clone(),
+                                        pinned_status_message: Some(summary),
+                                        loud_escalation_message: None,
+                                        add_labels: Vec::new(),
+                                        trigger_global_ops: false,
+                                    },
+                                },
+                            )
+                            .await?;
+
+                            ctx.state_mut(|s| {
+                                s.consecutive_runner_faults = 0;
+                                s.halted = false;
+                                s.last_fault_code = None;
+                                s.adversarial_verified_keys.insert(live_adv_key);
+                                s.last_adversarial_conclusion =
+                                    Some(CheckRunConclusion::Success);
+                                let eligible_automerge =
+                                    is_eligible_for_autonomous_squash_merge(
+                                        &AutonomousMergeEligibilityInput {
+                                            autonomy_mode: input.autonomy_mode,
+                                            kind: input.kind,
+                                            force_human_merge: s.force_human_merge,
+                                            head_branch: s.branch_name.as_deref(),
+                                            pr_body: None,
+                                            paused: s.paused,
+                                            halted: s.halted,
+                                            check_conclusion: s.last_check_conclusion,
+                                            adversarial_conclusion: s.last_adversarial_conclusion,
+                                            review_conclusion: s.last_review_conclusion,
+                                        },
+                                    );
+                                if eligible_automerge {
+                                    s.phase_label = "ready_to_autonomous_merge".into();
+                                    s.pending_automerge = Some(PendingAutonomousMerge {
+                                        pr_number: context.pr_number,
+                                        head_sha: context.head_sha.clone(),
+                                        base_sha: Some(context.base_sha.clone()),
+                                        issue_number: Some(effective_issue_number),
+                                    });
+                                } else {
+                                    s.phase_label = "awaiting_human_review".into();
+                                }
+                            });
+                            return Ok(());
+                        }
+                        DesignStepBackAction::ReSliceTicket => {
+                            let body_sha = context
+                                .issue_body_sha256
+                                .clone()
+                                .unwrap_or_else(|| compute_issue_body_sha256(&context.pr_title));
+                            let prompt_rev = ctx.state_mut(|s| {
+                                s.prompt_rev = s.prompt_rev.saturating_add(1);
+                                s.awaiting_clarification = true;
+                                s.halted = true;
+                                s.phase_label = "design_step_back_reslice".into();
+                                s.prompt_rev
+                            });
+                            let guidance = verdict
+                                .reslice_guidance
+                                .as_deref()
+                                .unwrap_or("")
+                                .trim();
+                            let question_md = format!(
+                                "**DesignStepBack (`ADR-0029`) recommends re-slicing this ticket instead of continuing rework.**\n\n\
+                                 **Architectural Rationale**: {}\n\n\
+                                 **Proposed Vertical Slicing**:\n{guidance}",
+                                verdict.rationale.trim()
+                            );
+                            publish_implement_effects(
+                                ctx,
+                                PublishImplementEffectsInput {
+                                    run_id: step_out.run_id,
+                                    workitem_id: input.workitem_id.clone(),
+                                    project_id: input.project_id.clone(),
+                                    owner: input.owner.clone(),
+                                    repo: input.repo.clone(),
+                                    issue_number: effective_issue_number,
+                                    epoch_id,
+                                    pool: input.default_pool,
+                                    task_role: Some(AgentTaskRole::DesignStepBack),
+                                    harness: step_out.harness,
+                                    model: step_out.model,
+                                    duration_ms: step_out.duration_ms,
+                                    started_at_ms: step_out.started_at_ms,
+                                    finished_at_ms: step_out.finished_at_ms,
+                                    usage: step_out.usage,
+                                    effect: ImplementEffectKind::NeedsClarification {
+                                        prompt_rev,
+                                        issue_body_sha256: body_sha,
+                                        question_md,
+                                        options: vec![
+                                            "(Recommended) Re-decompose this ticket into the proposed smaller vertical slices and replace PR #".to_string() + &context.pr_number.to_string(),
+                                            "Reply with `/tsf rework <guidance>` to force a structural pivot on the existing PR".to_string(),
+                                        ],
+                                        operator_login,
+                                        pr_number: Some(context.pr_number),
+                                    },
+                                },
+                            )
+                            .await?;
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+        }
+        ctx.state_mut(|s| {
+            s.phase_label = "running_rework".into();
+        });
+    }
+
+    let system_prompt = match effective_mode {
+        ReworkMode::Incremental => format!(
+            "You are executing the Rework Task for {}/{} PR #{} (`{}` at `{}`, base `{}` at `{}`). \
+Read /run/context/workitem.md (strictly the active failure packet, structural drift telemetry, accumulated Stage-2 invariants, <= 3 prior-attempt rollups, and project discoveries), \
+read and apply the staged host engineering skills (`tdd`, `codebase-design`, `domain-modeling`, `diagnosing-bugs`, `pr`) as relevant to the rework, \
+and inspect failing check output via `get_check_log` when needed. {}{} {} \
+Verify your fix with fast targeted checks/tests inside the container and commit promptly — clean-room `tsf/check` automatically runs the full multi-profile verification matrix after push. \
+Never modify `.github/workflows/**` or empty `.tsf.toml` `[[checks]]`. \
+Finish by calling `submit_proposal(CodeChange)` (including `review_replies` for addressed review threads) \
+or `submit_proposal(NeedsClarification)` if requirements or merge conflicts are genuinely ambiguous.",
+            input.owner,
+            input.repo,
+            context.pr_number,
+            context.head_branch,
+            context.head_sha,
+            context.base_branch,
+            context.base_sha,
+            commit_rule,
+            base_ref_note,
+            IN_CONTEXT_SIMPLIFY_DIRECTIVE
+        ),
+        ReworkMode::ArchitecturalEscalation => format!(
+            "You are executing an ESCALATED Architectural Redesign Rework Task (`rework_escalation`) for {}/{} PR #{} (`{}` at `{}`, base `{}` at `{}`). \
+Prior incremental patches failed to converge and caused whack-a-mole regressions under cold Stage-2 verification. \
+Read /run/context/workitem.md carefully — especially any Design Step-Back Architectural Directive, Structural Drift Telemetry, the Active Failure Packet, AND every item in `Accumulated Stage-2 Invariants (Do Not Regress)` — as ONE unified specification. \
+Do NOT bolt on another special-case flag or narrow heuristic; step back, rip out speculative workaround machinery, and refactor that subsystem cleanly into a deep module so ALL accumulated invariants hold simultaneously by construction. \
+Apply the staged host engineering skills (`diagnosing-bugs`, `codebase-design`, `tdd`, `domain-modeling`). {}{} {} \
+Verify every accumulated counterexample and targeted check inside the container before committing. \
+Finish by calling `submit_proposal(CodeChange)` (or `submit_proposal(NeedsClarification)` ONLY if the ticket specification itself contains an unresolvable human product contradiction).",
+            input.owner,
+            input.repo,
+            context.pr_number,
+            context.head_branch,
+            context.head_sha,
+            context.base_branch,
+            context.base_sha,
+            commit_rule,
+            base_ref_note,
+            IN_CONTEXT_SIMPLIFY_DIRECTIVE
+        ),
+        ReworkMode::FinalArbiter => format!(
+            "You are executing the FINAL AUTONOMOUS ARBITER Rework Task (`rework_escalation`) for {}/{} PR #{} (`{}` at `{}`, base `{}` at `{}`). \
+This is the final frontier escalation pass before `PolicyStop:ReworkCapReached`. \
+Read /run/context/workitem.md carefully — treat any Design Step-Back Architectural Directive, Structural Drift Telemetry, the Active Failure Packet, AND every item in `Accumulated Stage-2 Invariants (Do Not Regress)` as one joint formal specification. \
+Replace brittle ad-hoc patches or competing flags with a provably minimal, clean state model/invariant so ALL edge cases (replay, cancellation, timeouts, multi-future ordering) hold simultaneously without regression. \
+Apply the staged host engineering skills (`diagnosing-bugs`, `codebase-design`, `tdd`, `domain-modeling`). {}{} {} \
+Run targeted verification covering every accumulated counterexample inside the container before committing. \
+Finish by calling `submit_proposal(CodeChange)` (or `submit_proposal(NeedsClarification)` ONLY if the originating spec itself requires an unresolvable human product decision).",
+            input.owner,
+            input.repo,
+            context.pr_number,
+            context.head_branch,
+            context.head_sha,
+            context.base_branch,
+            context.base_sha,
+            commit_rule,
+            base_ref_note,
+            IN_CONTEXT_SIMPLIFY_DIRECTIVE
+        ),
+    };
+    let user_prompt = format!(
+        "Rework PR #{}: {}\n\nActive failure packet staged at /run/context/workitem.md and inline below:\n\n{}",
+        context.pr_number, context.pr_title, effective_prompt_packet_md
+    );
+
     let tier = if effective_mode.is_escalated() {
         RoutingTier::Heavy
     } else {
@@ -258,7 +578,7 @@ Finish by calling `submit_proposal(CodeChange)` (or `submit_proposal(NeedsClarif
         head_sha: Some(context.head_sha.clone()),
         system_prompt,
         prompt: user_prompt,
-        context_markdown: Some(context.prompt_packet_md.clone()),
+        context_markdown: Some(effective_prompt_packet_md),
         pool: input.default_pool,
         timeout_minutes: None,
         extra_refspecs,

@@ -1893,11 +1893,16 @@ async fn finish_automated_review_run_inner(
                 });
                 let skip_polish_fix70 = blocked_before_polish
                     && ctx.patched(super::FIX_SKIP_POST_REVIEW_POLISH_ON_ADV_BLOCK_OR_REWORK_PATCH);
+                let skip_standalone_simplify_adr29 = matches!(
+                    polish_choice,
+                    Some(PostReviewPolishChoice::Simplify)
+                ) && ctx.patched(super::ADR_0029_IN_CONTEXT_SIMPLIFY_PATCH);
                 if let Some(choice) = polish_choice
                     && arbiter_rework_findings.is_none()
                     && !arbiter_escalated_human
                     && !is_paused_before_polish
                     && !skip_polish_fix70
+                    && !skip_standalone_simplify_adr29
                 {
                     ctx.state_mut(|s| {
                         if p2_optimize {

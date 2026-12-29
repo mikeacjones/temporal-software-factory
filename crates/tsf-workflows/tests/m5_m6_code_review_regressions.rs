@@ -327,6 +327,7 @@ impl RegressionActivities {
             verification_contract: None,
             thrash_detected: false,
             included_invariants: 0,
+            structural_drift: None,
         })
     }
 

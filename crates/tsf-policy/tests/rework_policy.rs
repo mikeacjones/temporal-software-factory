@@ -68,6 +68,7 @@ fn rework_prompt_packet_injects_strictly_active_failure_caps_three_rollups_and_b
         },
         rework_mode: Default::default(),
         accumulated_invariants: vec![],
+        structural_drift: None,
         prior_attempts: rollups,
         discoveries,
     });
@@ -129,6 +130,7 @@ fn rework_prompt_packet_injects_strictly_active_failure_caps_three_rollups_and_b
         },
         rework_mode: Default::default(),
         accumulated_invariants: vec![],
+        structural_drift: None,
         prior_attempts: vec![],
         discoveries: vec![],
     });
@@ -174,6 +176,7 @@ fn rework_prompt_packet_injects_strictly_active_failure_caps_three_rollups_and_b
         },
         rework_mode: Default::default(),
         accumulated_invariants: vec![],
+        structural_drift: None,
         prior_attempts: vec![],
         discoveries: vec![],
     });
@@ -212,6 +215,7 @@ fn rework_prompt_packet_injects_strictly_active_failure_caps_three_rollups_and_b
         },
         rework_mode: Default::default(),
         accumulated_invariants: vec![],
+        structural_drift: None,
         prior_attempts: vec![],
         discoveries: vec![],
     });
@@ -317,6 +321,7 @@ fn rework_accumulates_stage2_invariants_detects_thrash_and_renders_final_arbiter
         },
         rework_mode: ReworkMode::FinalArbiter,
         accumulated_invariants: invs,
+        structural_drift: None,
         prior_attempts: vec![],
         discoveries: vec![],
     });
@@ -329,4 +334,90 @@ fn rework_accumulates_stage2_invariants_detects_thrash_and_renders_final_arbiter
     assert!(pkt.markdown.contains("pkg/temporal/runtime.blood:617-627"));
     assert!(pkt.markdown.contains("PrePolledCancelBeforeSecondPollJoinApp"));
     assert!(pkt.markdown.len() <= MAX_PROMPT_PACKET_BYTES);
+}
+
+#[test]
+fn structural_drift_telemetry_and_design_step_back_guardrails() {
+    use std::collections::{BTreeMap, BTreeSet};
+    use tsf_policy::mcp::{
+        AgentTaskRole, McpToolKind, RunProposal, can_call_tool, validate_proposal_structure,
+    };
+    use tsf_policy::rework::{
+        DesignStepBackAction, DesignStepBackVerdictProposal, compute_structural_drift,
+        count_type_definitions, enforce_design_step_back_guardrails,
+        render_design_step_back_guidance, render_structural_drift_markdown,
+    };
+
+    let sample_src = "\
+pub struct EngineState {}\n\
+priv enum PassRetryAction { A, B }\n\
+pub service Workflow {}\n\
+// pub struct CommentedOut {}\n\
+";
+    assert_eq!(count_type_definitions(sample_src), 3);
+
+    let mut init_files = BTreeMap::new();
+    init_files.insert("pkg/temporal/runtime.blood".into(), (1397, 5));
+    init_files.insert("pkg/temporal/runtime_tests.blood".into(), (1828, 10));
+
+    let mut curr_files = BTreeMap::new();
+    curr_files.insert("pkg/temporal/runtime.blood".into(), (3588, 23));
+    curr_files.insert("pkg/temporal/runtime_tests.blood".into(), (8995, 45));
+
+    let mut churn = BTreeMap::new();
+    churn.insert("pkg/temporal/runtime.blood".into(), 4600);
+    churn.insert("pkg/temporal/runtime_tests.blood".into(), 7200);
+
+    let drift = compute_structural_drift(18, &init_files, &curr_files, &churn);
+    assert!(drift.drift_warning);
+    assert_eq!(drift.rework_commit_count, 17);
+    assert_eq!(drift.total_net_new_source_types, 18);
+    assert!(drift.max_source_growth_x100 >= 250);
+    assert!(drift.max_source_churn_x100 >= 320);
+    let md = render_structural_drift_markdown(&drift);
+    assert!(md.contains("Structural Drift & Epicycle Telemetry"));
+    assert!(md.contains("pkg/temporal/runtime.blood"));
+
+    // Guardrail MUST downgrade DeferAsFollowUp when AutomatedReview is NOT clean!
+    let defer_verdict = DesignStepBackVerdictProposal {
+        action: DesignStepBackAction::DeferAsFollowUp,
+        rationale: "Contrived synthetic interleaving".into(),
+        root_cause_brief: None,
+        rip_out_targets: vec![],
+        replacement_architecture: None,
+        follow_up_title: Some("Follow up on synthetic probe".into()),
+        follow_up_body_md: Some("Details".into()),
+        reslice_guidance: None,
+    };
+    assert!(defer_verdict.validate().is_ok());
+    let (downgraded, note) = enforce_design_step_back_guardrails(&defer_verdict, true, false);
+    assert_eq!(downgraded, DesignStepBackAction::TargetedPatch);
+    assert!(note.is_some());
+    let (allowed, no_note) = enforce_design_step_back_guardrails(&defer_verdict, true, true);
+    assert_eq!(allowed, DesignStepBackAction::DeferAsFollowUp);
+    assert!(no_note.is_none());
+
+    // Role lock & StructuralPivot guidance rendering.
+    let pivot = DesignStepBackVerdictProposal {
+        action: DesignStepBackAction::StructuralPivot,
+        rationale: "Speculative rollback machine grew 2.57x with +18 structs".into(),
+        root_cause_brief: Some("Shallow raw poll_* seam forces speculative multi-pass rollback".into()),
+        rip_out_targets: vec!["DowngradeVerifiedPoll".into(), "UnfreezeSoftPoll".into()],
+        replacement_architecture: Some("Move polling behind deep combinators on Workflow".into()),
+        follow_up_title: None,
+        follow_up_body_md: None,
+        reslice_guidance: None,
+    };
+    validate_proposal_structure(
+        AgentTaskRole::DesignStepBack,
+        &RunProposal::DesignStepBackVerdict(pivot.clone()),
+        &BTreeSet::new(),
+    )
+    .expect("DesignStepBack may submit DesignStepBackVerdict");
+    assert!(!AgentTaskRole::DesignStepBack.requires_git_commits());
+    assert!(can_call_tool(AgentTaskRole::DesignStepBack, McpToolKind::GetCheckLog));
+    assert!(!can_call_tool(AgentTaskRole::DesignStepBack, McpToolKind::StageArtifact));
+    let guidance = render_design_step_back_guidance(DesignStepBackAction::StructuralPivot, &pivot, None);
+    assert!(guidance.contains("MANDATORY STRUCTURAL PIVOT"));
+    assert!(guidance.contains("DowngradeVerifiedPoll"));
 }

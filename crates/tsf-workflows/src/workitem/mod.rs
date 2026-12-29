@@ -115,6 +115,14 @@ pub(crate) const FIX_REWORK_ESCALATION_CONVERGENCE_PATCH: &str =
 pub(crate) const FIX_SKIP_POST_REVIEW_POLISH_ON_ADV_BLOCK_OR_REWORK_PATCH: &str =
     "fix-skip-post-review-polish-on-adv-block-or-rework-v1";
 
+/// ADR-0008 replay patch ID gating ADR-0029 fast read-only `DesignStepBack` architectural triage
+/// before coding `Rework` on Stage-2 `AdversarialFailed` or thrashing/drifting `ReviewChangesRequested`.
+pub(crate) const ADR_0029_DESIGN_STEP_BACK_PATCH: &str = "adr-0029-design-step-back-v1";
+
+/// ADR-0008 replay patch ID gating ADR-0029 in-context pre-commit deepen & simplify (skipping
+/// redundant standalone cold `Simplify` containers on routine PRs).
+pub(crate) const ADR_0029_IN_CONTEXT_SIMPLIFY_PATCH: &str = "adr-0029-in-context-simplify-v1";
+
 /// Maximum automated pre-merge base-conflict resolution `Rework` attempts per epoch (`#33`).
 pub const MAX_CONFLICT_REWORK_PER_EPOCH: u8 = 1;
 
@@ -2837,6 +2845,7 @@ impl WorkItemWorkflow {
                         });
                         if let Some(simp) = pre_brake_simplify_candidate
                             && ctx.patched("fix-pre-brake-simplify-v1")
+                            && !ctx.patched(ADR_0029_IN_CONTEXT_SIMPLIFY_PATCH)
                             && !(suppress_rework_simplify
                                 && ctx.patched(FIX_REWORK_ESCALATION_CONVERGENCE_PATCH))
                         {

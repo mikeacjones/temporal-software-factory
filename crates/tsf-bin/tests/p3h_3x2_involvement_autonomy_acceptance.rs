@@ -1514,6 +1514,7 @@ impl ReworkContextFetcher for P3hDeliveryExecutor {
                 verification_contract: Some(contract),
                 thrash_detected: false,
                 included_invariants: 0,
+                structural_drift: None,
             })
         })
     }

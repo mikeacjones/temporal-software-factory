@@ -309,9 +309,13 @@ pub(crate) async fn run_implement_task(
         "You are executing the Implement Task for {}/{} issue #{}. \
 Read /run/context/workitem.md, repo standards (AGENTS.md, GLOSSARY.md, .tsf.toml), \
 and read and apply the staged host engineering skills (`tdd`, `codebase-design`, `domain-modeling`, `diagnosing-bugs`, `pr`) as relevant to the ticket. \
-Implement clean, tested commits on top of base {}, never modify .github/workflows/** or empty .tsf.toml [[checks]], \
-and finish by calling submit_proposal(CodeChange) or submit_proposal(NeedsClarification).",
-        input.owner, input.repo, context.issue_number, context.base_sha
+Implement clean, tested commits on top of base {}, never modify .github/workflows/** or empty .tsf.toml [[checks]]. {} \
+Finish by calling submit_proposal(CodeChange) or submit_proposal(NeedsClarification).",
+        input.owner,
+        input.repo,
+        context.issue_number,
+        context.base_sha,
+        tsf_policy::rework::IN_CONTEXT_SIMPLIFY_DIRECTIVE
     );
     let user_prompt = format!(
         "Implement issue #{}: {}\n\nFull context packet is staged at /run/context/workitem.md and inline below:\n\n{}",

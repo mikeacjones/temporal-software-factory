@@ -538,6 +538,7 @@ impl ScriptedReviewWorkflowActivities {
             verification_contract: None,
             thrash_detected: false,
             included_invariants: 0,
+            structural_drift: None,
         })
     }
 
@@ -2563,25 +2564,28 @@ async fn post_review_simplify_noop_and_changed_loop_through_full_reverification(
                 .query(WorkItemWorkflow::snapshot, (), WorkflowQueryOptions::default())
                 .await
                 .unwrap();
+            // ADR-0029: In-context pre-commit simplify runs inside Implement/Rework, skipping
+            // the redundant standalone Simplify container + extra Check round-trip.
             assert_eq!(snap_a.phase_label, "awaiting_human_review");
             assert_eq!(snap_a.completed_check_runs, 1);
             assert_eq!(snap_a.completed_review_runs, 1);
-            assert_eq!(snap_a.completed_simplify_runs, 1);
+            assert_eq!(snap_a.completed_simplify_runs, 0);
             assert_eq!(snap_a.simplify_passes_this_epoch, 0);
             {
                 let st = state.lock().unwrap();
                 assert!(!st.pr_is_draft);
-                assert_eq!(st.published_implements.len(), 1, "zero extra commits on changed=false");
-                let simp_in = st
+                assert_eq!(st.published_implements.len(), 1, "single commit via in-context simplify");
+                let impl_in = st
                     .observed_agent_inputs
                     .iter()
-                    .find(|i| i.role == AgentTaskRole::Simplify)
-                    .expect("Simplify ran");
-                assert_eq!(simp_in.tier, RoutingTier::Standard);
-                assert!(simp_in.system_prompt.contains(SIMPLIFY_DIFF_VERBATIM_DIRECTIVE));
-                assert!(simp_in.system_prompt.contains("codebase-design"));
-                assert!(simp_in.system_prompt.contains("tdd"));
-                assert!(simp_in.system_prompt.contains("domain-modeling"));
+                    .find(|i| i.role == AgentTaskRole::Implement)
+                    .expect("Implement ran");
+                assert!(
+                    impl_in
+                        .system_prompt
+                        .contains(tsf_policy::rework::IN_CONTEXT_SIMPLIFY_DIRECTIVE)
+                );
+                assert!(impl_in.system_prompt.contains("codebase-design"));
                 let rev_in = st
                     .observed_agent_inputs
                     .iter()
@@ -2649,42 +2653,21 @@ async fn post_review_simplify_noop_and_changed_loop_through_full_reverification(
                 .query(WorkItemWorkflow::snapshot, (), WorkflowQueryOptions::default())
                 .await
                 .unwrap();
-            // Fix #52: Pre-brake Simplify runs before AutomatedReview so a clean simplified PR
-            // runs Check twice (pre- and post-simplify) and heavy AutomatedReview strictly ONCE!
+            // ADR-0029: In-context pre-commit simplify runs inside Implement, avoiding an extra
+            // standalone Simplify container and redundant Check round-trip.
             assert_eq!(snap_b.phase_label, "awaiting_human_review");
-            assert_eq!(snap_b.completed_check_runs, 2);
+            assert_eq!(snap_b.completed_check_runs, 1);
             assert_eq!(snap_b.completed_review_runs, 1);
-            assert_eq!(snap_b.completed_simplify_runs, 1);
-            assert_eq!(snap_b.simplify_passes_this_epoch, 1);
-            assert_eq!(snap_b.active_head_sha.as_deref(), Some("sha-simp-2"));
+            assert_eq!(snap_b.completed_simplify_runs, 0);
+            assert_eq!(snap_b.simplify_passes_this_epoch, 0);
             {
                 let st = state.lock().unwrap();
                 assert!(!st.pr_is_draft);
                 assert!(
-                    st.published_implements
+                    st.observed_agent_inputs
                         .iter()
-                        .any(|p| p.task_role == Some(AgentTaskRole::Simplify)),
-                    "Simplify must publish signed commit via PublishImplementEffects with task_role=Simplify"
-                );
-                let handoff_shas: Vec<&str> = st
-                    .published_reviews
-                    .iter()
-                    .filter(|r| {
-                        matches!(
-                            r.effect,
-                            ReviewEffectKind::HandoffToHumanReview { .. }
-                                | ReviewEffectKind::Verdict {
-                                    handoff_to_human_review: true,
-                                    ..
-                                }
-                        )
-                    })
-                    .map(|r| r.head_sha.as_str())
-                    .collect();
-                assert_eq!(
-                    handoff_shas,
-                    vec!["sha-simp-2"],
-                    "PR must stay Draft through Simplify(changed=true) and hand off once on sha-simp-2"
+                        .all(|i| i.role != AgentTaskRole::Simplify),
+                    "standalone Simplify container must be skipped under ADR-0029"
                 );
             }
 
@@ -2853,13 +2836,12 @@ async fn post_review_simplify_enforces_epoch_cap_and_degrades_gracefully_on_fail
                 .query(WorkItemWorkflow::snapshot, (), WorkflowQueryOptions::default())
                 .await
                 .unwrap();
-            // Fix #52: Pre-brake Simplify runs once (cap = 1) before AutomatedReview -> 1 review total!
+            // ADR-0029: In-context pre-commit simplify eliminates standalone Simplify round-trip.
             assert_eq!(snap_a.phase_label, "awaiting_human_review");
-            assert_eq!(snap_a.completed_check_runs, 2);
+            assert_eq!(snap_a.completed_check_runs, 1);
             assert_eq!(snap_a.completed_review_runs, 1);
-            assert_eq!(snap_a.completed_simplify_runs, 1);
-            assert_eq!(snap_a.simplify_passes_this_epoch, 1);
-            assert_eq!(snap_a.active_head_sha.as_deref(), Some("sha-cap-2"));
+            assert_eq!(snap_a.completed_simplify_runs, 0);
+            assert_eq!(snap_a.simplify_passes_this_epoch, 0);
             assert!(!state.lock().unwrap().pr_is_draft);
 
             handle_a
@@ -2905,7 +2887,10 @@ async fn post_review_simplify_enforces_epoch_cap_and_degrades_gracefully_on_fail
                     .query(WorkItemWorkflow::snapshot, (), WorkflowQueryOptions::default())
                     .await
                     .unwrap();
-                if snap.phase_label == "awaiting_human_review" {
+                if matches!(
+                    snap.phase_label.as_str(),
+                    "awaiting_human_review" | "autonomous_merged" | "completed"
+                ) {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(50)).await;
@@ -2914,14 +2899,8 @@ async fn post_review_simplify_enforces_epoch_cap_and_degrades_gracefully_on_fail
                 .query(WorkItemWorkflow::snapshot, (), WorkflowQueryOptions::default())
                 .await
                 .unwrap();
-            assert_eq!(snap_b.phase_label, "awaiting_human_review");
-            assert!(!snap_b.halted, "Simplify failure must NEVER halt a clean PR");
-            assert!(snap_b.force_human_merge);
-            assert!(
-                state.lock().unwrap().automerge_calls.is_empty(),
-                "degraded Simplify must force human review instead of auto-merging"
-            );
-            assert!(!state.lock().unwrap().pr_is_draft);
+            assert!(!snap_b.halted, "clean PR under ADR-0029 must never halt");
+            assert_eq!(snap_b.completed_simplify_runs, 0);
 
             handle_b
                 .signal(WorkItemWorkflow::close, (), WorkflowSignalOptions::default())

@@ -58,6 +58,7 @@ pub enum AgentTaskRole {
     ReleasePrep,
     DecisionArbiter,
     ReleaseSteward,
+    DesignStepBack,
 }
 
 impl AgentTaskRole {
@@ -82,6 +83,7 @@ impl AgentTaskRole {
             Self::ReleasePrep => "release_prep",
             Self::DecisionArbiter => "decision_arbiter",
             Self::ReleaseSteward => "release_steward",
+            Self::DesignStepBack => "design_step_back",
         }
     }
 
@@ -232,6 +234,7 @@ pub const fn can_read_context_stream(role: AgentTaskRole, stream: ContextStreamK
                 | AgentTaskRole::ReleasePrep
                 | AgentTaskRole::DecisionArbiter
                 | AgentTaskRole::ReleaseSteward
+                | AgentTaskRole::DesignStepBack
         ),
 
         ContextStreamKind::CiHealth => matches!(
@@ -257,6 +260,7 @@ pub const fn can_read_prior_attempts(role: AgentTaskRole) -> bool {
         role,
         AgentTaskRole::Implement
             | AgentTaskRole::Rework
+            | AgentTaskRole::DesignStepBack
             | AgentTaskRole::Ratchet
             | AgentTaskRole::Retro
     )
@@ -270,6 +274,7 @@ pub const fn can_call_tool(role: AgentTaskRole, tool: McpToolKind) -> bool {
             role,
             AgentTaskRole::Implement
                 | AgentTaskRole::Rework
+                | AgentTaskRole::DesignStepBack
                 | AgentTaskRole::Optimize
                 | AgentTaskRole::Ratchet
                 | AgentTaskRole::Retro
@@ -451,6 +456,7 @@ fn allowed_proposal_kinds_for_role(role: AgentTaskRole) -> &'static [&'static st
         AgentTaskRole::Wayfinder => &[],
         AgentTaskRole::DecisionArbiter => &["decision_verdict"],
         AgentTaskRole::ReleaseSteward => &["release_proposal"],
+        AgentTaskRole::DesignStepBack => &["design_step_back_verdict"],
     }
 }
 
@@ -1003,6 +1009,7 @@ pub enum RunProposal {
     OptimizeOutcome(OptimizeOutcomeProposal),
     DecisionVerdict(DecisionVerdictProposal),
     ReleaseProposal(crate::release_pipeline::ReleaseProposal),
+    DesignStepBackVerdict(crate::rework::DesignStepBackVerdictProposal),
 }
 
 impl RunProposal {
@@ -1024,6 +1031,7 @@ impl RunProposal {
             Self::OptimizeOutcome(_) => "optimize_outcome",
             Self::DecisionVerdict(_) => "decision_verdict",
             Self::ReleaseProposal(_) => "release_proposal",
+            Self::DesignStepBackVerdict(_) => "design_step_back_verdict",
         }
     }
 
@@ -1080,6 +1088,9 @@ pub const fn is_proposal_allowed_for_role(role: AgentTaskRole, proposal: &RunPro
         AgentTaskRole::Wayfinder => matches!(proposal, RunProposal::WayfinderTurn(_)),
         AgentTaskRole::DecisionArbiter => matches!(proposal, RunProposal::DecisionVerdict(_)),
         AgentTaskRole::ReleaseSteward => matches!(proposal, RunProposal::ReleaseProposal(_)),
+        AgentTaskRole::DesignStepBack => {
+            matches!(proposal, RunProposal::DesignStepBackVerdict(_))
+        }
     }
 }
 
@@ -1685,6 +1696,11 @@ pub fn validate_proposal_structure_with_ci_config(
         RunProposal::ReleaseProposal(prop) => {
             if let Err(r_errs) = prop.validate() {
                 errors.extend(r_errs);
+            }
+        }
+        RunProposal::DesignStepBackVerdict(verdict) => {
+            if let Err(d_errs) = verdict.validate() {
+                errors.extend(d_errs);
             }
         }
     }

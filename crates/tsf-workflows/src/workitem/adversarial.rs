@@ -192,7 +192,7 @@ async fn execute_child_adversarial_run(
     }
 }
 
-async fn publish_adversarial_effects(
+pub(crate) async fn publish_adversarial_effects(
     ctx: &mut WorkflowContext<WorkItemWorkflow>,
     req: PublishAdversarialEffectsInput,
 ) -> WorkflowResult<PublishAdversarialEffectsOutput> {

@@ -28,7 +28,8 @@ use tsf_policy::mcp::RunProposal;
 use tsf_policy::rework::{
     AccumulatedInvariantEntry, ActiveFailurePacket, CoalescedReviewComment,
     MAX_ACCUMULATED_INVARIANTS, MAX_PRIOR_ATTEMPT_ROLLUPS, PriorAttemptRollup, ReworkMode,
-    ReworkOrigin, ReworkPromptInput, build_rework_prompt_packet, detect_subsystem_thrash,
+    ReworkOrigin, ReworkPromptInput, StructuralDriftTelemetry, build_rework_prompt_packet,
+    compute_structural_drift, count_type_definitions, detect_subsystem_thrash,
     extract_invariants_from_proposal,
 };
 use tsf_policy::workitem::WorkItemKind;
@@ -701,7 +702,10 @@ impl ReworkContextFetcher for LiveReworkContextFetcher {
                 active_failure,
                 ActiveFailurePacket::BaseMergeConflict { .. }
             );
-            let thrash_detected = detect_subsystem_thrash(&accumulated_invariants).is_some();
+            let structural_drift =
+                compute_git_structural_drift(&mirror_dir, &base_sha, &head_sha);
+            let thrash_detected = detect_subsystem_thrash(&accumulated_invariants).is_some()
+                || structural_drift.as_ref().is_some_and(|d| d.drift_warning);
             let effective_rework_mode = match input.rework_mode {
                 ReworkMode::FinalArbiter => ReworkMode::FinalArbiter,
                 ReworkMode::ArchitecturalEscalation => ReworkMode::ArchitecturalEscalation,
@@ -732,6 +736,7 @@ impl ReworkContextFetcher for LiveReworkContextFetcher {
                 active_failure,
                 rework_mode: effective_rework_mode,
                 accumulated_invariants,
+                structural_drift: structural_drift.clone(),
                 prior_attempts,
                 discoveries,
             });
@@ -783,11 +788,128 @@ impl ReworkContextFetcher for LiveReworkContextFetcher {
                 },
                 contract_sha256: packet.contract_sha256,
                 verification_contract: packet.verification_contract,
-                thrash_detected: packet.thrash_detected,
+                thrash_detected: thrash_detected || packet.thrash_detected,
                 included_invariants: packet.included_invariants,
+                structural_drift,
             })
         })
     }
+}
+
+/// Compute git-derived structural drift telemetry comparing the branch's initial `Implement`
+/// commit against `head_sha` across all rework commits in `mirror_dir` (0 LLM tokens, ADR-0029).
+fn compute_git_structural_drift(
+    mirror_dir: &Path,
+    base_sha: &str,
+    head_sha: &str,
+) -> Option<StructuralDriftTelemetry> {
+    if !mirror_dir.exists() || base_sha.trim().is_empty() || head_sha.trim().is_empty() {
+        return None;
+    }
+    let rev_range = format!("{base_sha}..{head_sha}");
+    let rev_out = Command::new("git")
+        .arg("--git-dir")
+        .arg(mirror_dir)
+        .args(["rev-list", "--reverse", &rev_range])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()
+        .ok()?;
+    if !rev_out.status.success() {
+        return None;
+    }
+    let commits: Vec<String> = String::from_utf8_lossy(&rev_out.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(ToString::to_string)
+        .collect();
+    if commits.len() < 2 {
+        return None;
+    }
+    let initial_sha = &commits[0];
+
+    let diff_out = Command::new("git")
+        .arg("--git-dir")
+        .arg(mirror_dir)
+        .args(["diff", "--name-only", base_sha, head_sha])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()
+        .ok()?;
+    if !diff_out.status.success() {
+        return None;
+    }
+    let changed_paths: Vec<String> = String::from_utf8_lossy(&diff_out.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .take(30)
+        .map(ToString::to_string)
+        .collect();
+    if changed_paths.is_empty() {
+        return None;
+    }
+
+    let read_metrics = |sha: &str, path: &str| -> (u32, u32) {
+        let spec = format!("{sha}:{path}");
+        let Ok(out) = Command::new("git")
+            .arg("--git-dir")
+            .arg(mirror_dir)
+            .args(["show", &spec])
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .output()
+        else {
+            return (0, 0);
+        };
+        if !out.status.success() || out.stdout.len() > 2 * 1024 * 1024 {
+            return (0, 0);
+        }
+        let Ok(text) = std::str::from_utf8(&out.stdout) else {
+            return (0, 0);
+        };
+        let lines = u32::try_from(text.lines().count()).unwrap_or(u32::MAX);
+        let types = count_type_definitions(text);
+        (lines, types)
+    };
+
+    let mut initial_files = BTreeMap::new();
+    let mut current_files = BTreeMap::new();
+    for path in &changed_paths {
+        let init = read_metrics(initial_sha, path);
+        let curr = read_metrics(head_sha, path);
+        if init.0 > 0 || curr.0 > 0 {
+            initial_files.insert(path.clone(), init);
+            current_files.insert(path.clone(), curr);
+        }
+    }
+
+    let rework_range = format!("{initial_sha}..{head_sha}");
+    let mut rework_churn: BTreeMap<String, u32> = BTreeMap::new();
+    if let Ok(numstat_out) = Command::new("git")
+        .arg("--git-dir")
+        .arg(mirror_dir)
+        .args(["log", "--numstat", "--format=", &rework_range])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()
+        && numstat_out.status.success()
+    {
+        for line in String::from_utf8_lossy(&numstat_out.stdout).lines() {
+            let mut cols = line.split('\t');
+            let Some(add_s) = cols.next() else { continue };
+            let Some(del_s) = cols.next() else { continue };
+            let Some(path) = cols.next() else { continue };
+            let add = add_s.trim().parse::<u32>().unwrap_or(0);
+            let del = del_s.trim().parse::<u32>().unwrap_or(0);
+            let entry = rework_churn.entry(path.trim().to_string()).or_insert(0);
+            *entry = entry.saturating_add(add.saturating_add(del));
+        }
+    }
+
+    Some(compute_structural_drift(
+        u32::try_from(commits.len()).unwrap_or(u32::MAX),
+        &initial_files,
+        &current_files,
+        &rework_churn,
+    ))
 }
 
 fn read_run_proposal_json(state_dir: &Path, run_ulid: &str) -> Option<RunProposal> {
