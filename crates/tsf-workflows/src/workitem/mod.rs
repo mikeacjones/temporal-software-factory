@@ -108,6 +108,13 @@ pub const MAX_AUTONOMOUS_REWORK_ATTEMPTS_PER_EPOCH: u8 = 4;
 pub(crate) const FIX_REWORK_ESCALATION_CONVERGENCE_PATCH: &str =
     "fix-rework-escalation-convergence-v1";
 
+/// ADR-0008 replay patch ID gating Fix #70: never run post-review `Simplify`/`Optimize` polish
+/// when parallel Stage-2 `AdversarialVerify` has failed or has not yet passed on `head_sha`,
+/// when `pending_rework`/`halted` is set, or (for `Simplify`) when the PR is actively recovering
+/// in rework (`rework_attempts_in_epoch > 0`).
+pub(crate) const FIX_SKIP_POST_REVIEW_POLISH_ON_ADV_BLOCK_OR_REWORK_PATCH: &str =
+    "fix-skip-post-review-polish-on-adv-block-or-rework-v1";
+
 /// Maximum automated pre-merge base-conflict resolution `Rework` attempts per epoch (`#33`).
 pub const MAX_CONFLICT_REWORK_PER_EPOCH: u8 = 1;
 

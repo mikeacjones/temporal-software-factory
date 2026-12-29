@@ -1858,11 +1858,46 @@ async fn finish_automated_review_run_inner(
                 // runs `AgentTaskRole::Optimize` OR `AgentTaskRole::Simplify` (never both),
                 // consuming `polish_attempted_this_epoch` BEFORE dispatching the child RunWorkflow
                 // so a Noop or degraded polish run never loops or triggers a second polish pass.
-                let is_paused_before_polish = ctx.state(|s| s.paused);
+                // Fix #70: NEVER dispatch post-review polish when parallel Stage-2
+                // `AdversarialVerify` has failed or has not yet verified this SHA, when
+                // `pending_rework`/`halted` is active, or (for `Simplify`) when the PR is
+                // actively in rework recovery (`rework_attempts_in_epoch > 0`).
+                let (is_paused_before_polish, blocked_before_polish) = ctx.state(|s| {
+                    let require_adv = !is_companion
+                        && (s.adversarial_enabled
+                            || input.autonomy_mode == AutonomyMode::AutonomousSquash
+                            || s.active_climb_name.is_some());
+                    let adv_verified_for_head = !require_adv
+                        || s.adversarial_verified_keys.contains(
+                            &super::scoped_adversarial_idempotency_key_with_host(
+                                None,
+                                None,
+                                None,
+                                &input.owner,
+                                &input.repo,
+                                context.pr_number,
+                                &context.head_sha,
+                            ),
+                        );
+                    let is_simplify_choice =
+                        matches!(polish_choice, Some(PostReviewPolishChoice::Simplify));
+                    let blocked = blocked_by_parallel_adv
+                        || s.pending_rework.is_some()
+                        || s.halted
+                        || s.quota_resume_at_ms.is_some()
+                        || (!is_companion
+                            && s.last_adversarial_conclusion == Some(CheckRunConclusion::Failure))
+                        || !adv_verified_for_head
+                        || (is_simplify_choice && s.rework_attempts_in_epoch > 0);
+                    (s.paused, blocked)
+                });
+                let skip_polish_fix70 = blocked_before_polish
+                    && ctx.patched(super::FIX_SKIP_POST_REVIEW_POLISH_ON_ADV_BLOCK_OR_REWORK_PATCH);
                 if let Some(choice) = polish_choice
                     && arbiter_rework_findings.is_none()
                     && !arbiter_escalated_human
                     && !is_paused_before_polish
+                    && !skip_polish_fix70
                 {
                     ctx.state_mut(|s| {
                         if p2_optimize {
