@@ -277,6 +277,7 @@ pub fn build_container_path_with_toolchains(pins: &[ToolchainPinSpec]) -> Option
         .iter()
         .map(|p| guest_toolchain_bin_dir(p.kind, &p.version))
         .collect();
+    parts.push("/home/runner/.local/bin".into());
     parts.push("/home/runner/.cargo/bin".into());
     parts.push("/usr/local/sbin".into());
     parts.push("/usr/local/bin".into());
@@ -387,7 +388,9 @@ jobs:
         assert_eq!(from_file[0].source, ToolchainPinSource::RepoVersionFile);
 
         let path = build_container_path_with_toolchains(&from_file).expect("PATH built");
-        assert!(path.starts_with("/opt/tsf-toolchains/blood/v0.0.26:/home/runner/.cargo/bin:"));
+        assert!(path.starts_with(
+            "/opt/tsf-toolchains/blood/v0.0.26:/home/runner/.local/bin:/home/runner/.cargo/bin:"
+        ));
     }
 
     #[test]
