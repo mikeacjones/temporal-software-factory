@@ -2545,6 +2545,177 @@ impl GitHubAppClient {
         let created: CreatedCheckRunDetails = resp.json().await?;
         Ok(created)
     }
+
+    /// Create (or idempotently fetch existing) GitHub Release for `req.tag_name` using a
+    /// downscoped `contents: write` installation token (ADR-0026, Fix #67).
+    pub async fn create_or_get_github_release(
+        &self,
+        owner: &str,
+        repo: &str,
+        req: &CreateGitHubReleaseRequest,
+    ) -> Result<GitHubReleaseInfo, GitHubError> {
+        let now_secs = current_unix_secs();
+        let scope = TokenScope::for_repo(repo).with_permission("contents", "write");
+        let token = self.installation_token(owner, &scope, now_secs).await?;
+
+        // Idempotency check: reuse existing release if this tag already has one.
+        let get_resp = self
+            .http
+            .get(format!(
+                "{}/repos/{owner}/{repo}/releases/tags/{}",
+                self.api_base_url, req.tag_name
+            ))
+            .bearer_auth(token.as_str())
+            .header("Accept", "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", GITHUB_API_VERSION)
+            .send()
+            .await?;
+        if get_resp.status().is_success() {
+            let existing: GitHubReleaseApi = get_resp.json().await?;
+            return Ok(existing.into());
+        }
+
+        let payload = serde_json::json!({
+            "tag_name": req.tag_name,
+            "target_commitish": req.target_commitish,
+            "name": req.name,
+            "body": req.body,
+            "draft": req.draft,
+            "prerelease": req.prerelease,
+            "generate_release_notes": req.generate_release_notes,
+        });
+        let resp = self
+            .http
+            .post(format!("{}/repos/{owner}/{repo}/releases", self.api_base_url))
+            .bearer_auth(token.as_str())
+            .header("Accept", "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", GITHUB_API_VERSION)
+            .json(&payload)
+            .send()
+            .await?;
+        let resp = check_github_response(resp, now_secs).await?;
+        let created: GitHubReleaseApi = resp.json().await?;
+        Ok(created.into())
+    }
+
+    /// Upload a binary/archive/checksums asset onto an existing GitHub Release (idempotent on
+    /// HTTP 422 `already_exists`, ADR-0026, Fix #67).
+    pub async fn upload_github_release_asset(
+        &self,
+        owner: &str,
+        repo: &str,
+        upload_url_template: &str,
+        asset_name: &str,
+        content_type: &str,
+        bytes: Vec<u8>,
+    ) -> Result<UploadedGitHubReleaseAsset, GitHubError> {
+        let now_secs = current_unix_secs();
+        let scope = TokenScope::for_repo(repo).with_permission("contents", "write");
+        let token = self.installation_token(owner, &scope, now_secs).await?;
+
+        let base_upload = upload_url_template
+            .split('{')
+            .next()
+            .unwrap_or(upload_url_template);
+        let resp = self
+            .http
+            .post(base_upload)
+            .query(&[("name", asset_name)])
+            .bearer_auth(token.as_str())
+            .header("Accept", "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", GITHUB_API_VERSION)
+            .header("Content-Type", content_type)
+            .body(bytes)
+            .send()
+            .await?;
+        if resp.status().as_u16() == 422 {
+            let raw = resp.text().await.unwrap_or_default();
+            if raw.to_ascii_lowercase().contains("already_exists") {
+                return Ok(UploadedGitHubReleaseAsset {
+                    name: asset_name.to_string(),
+                    browser_download_url: String::new(),
+                    already_existed: true,
+                });
+            }
+            return Err(GitHubError::Api {
+                status: 422,
+                message: raw,
+            });
+        }
+        let resp = check_github_response(resp, now_secs).await?;
+        let parsed: GitHubReleaseAssetApi = resp.json().await?;
+        Ok(UploadedGitHubReleaseAsset {
+            name: parsed.name,
+            browser_download_url: parsed.browser_download_url,
+            already_existed: false,
+        })
+    }
+}
+
+/// Request payload for `POST /repos/{owner}/{repo}/releases` (ADR-0026).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateGitHubReleaseRequest {
+    pub tag_name: String,
+    pub target_commitish: String,
+    pub name: String,
+    pub body: String,
+    pub draft: bool,
+    pub prerelease: bool,
+    pub generate_release_notes: bool,
+}
+
+/// Published GitHub Release metadata (ADR-0026).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitHubReleaseInfo {
+    pub id: u64,
+    pub tag_name: String,
+    pub html_url: String,
+    pub upload_url: String,
+    pub draft: bool,
+    pub prerelease: bool,
+}
+
+/// Receipt for one uploaded GitHub Release asset (ADR-0026).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UploadedGitHubReleaseAsset {
+    pub name: String,
+    pub browser_download_url: String,
+    pub already_existed: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct GitHubReleaseApi {
+    id: u64,
+    tag_name: String,
+    #[serde(default)]
+    html_url: String,
+    #[serde(default)]
+    upload_url: String,
+    #[serde(default)]
+    draft: bool,
+    #[serde(default)]
+    prerelease: bool,
+}
+
+impl From<GitHubReleaseApi> for GitHubReleaseInfo {
+    fn from(v: GitHubReleaseApi) -> Self {
+        Self {
+            id: v.id,
+            tag_name: v.tag_name,
+            html_url: v.html_url,
+            upload_url: v.upload_url,
+            draft: v.draft,
+            prerelease: v.prerelease,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct GitHubReleaseAssetApi {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    browser_download_url: String,
 }
 
 impl CheckPublishSurface for GitHubAppClient {

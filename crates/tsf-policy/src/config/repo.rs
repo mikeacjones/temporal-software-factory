@@ -59,6 +59,9 @@ pub struct RepoConfig {
     /// (ADR-0025, Fix #66).
     #[serde(default)]
     pub self_healing: SelfHealingConfig,
+    /// Per-project declarative release pipeline configuration (ADR-0026, Fix #67).
+    #[serde(default)]
+    pub release: ReleaseConfig,
 }
 
 /// Opt-in policy for autonomous `.github/workflows/**` edits (ADR-0023, Fix #64).
@@ -254,6 +257,148 @@ impl SelfHealingConfig {
 
     pub fn effective_quarantine_ttl_ms(&self) -> i64 {
         i64::from(self.quarantine_ttl_minutes.max(5)) * 60_000
+    }
+}
+
+/// Generic factory release publication strategy (ADR-0026, Fix #67).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ReleaseStrategy {
+    /// Push an Ed25519 SSH-signed annotated Git tag (`vX.Y.Z`) and publish a GitHub Release
+    /// with optional prebuilt binary/archive assets + host-generated `SHA256SUMS.txt`.
+    #[default]
+    GithubTagRelease,
+}
+
+/// One per-project prebuilt binary/archive artifact built in a disposable Runner and attached
+/// to the GitHub Release alongside `SHA256SUMS.txt` (ADR-0026, Fix #67).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ReleaseArtifactSpec {
+    /// Logical asset name / filename attached to the GitHub Release (e.g.
+    /// `"libtemporal_blood_core-linux-arm64.tar.gz"`).
+    pub name: String,
+    /// Shell command executed inside a disposable Runner checkout of the release commit to build
+    /// the artifact (receives `TSF_RELEASE_TAG`, `TSF_RELEASE_VERSION`, `TSF_RELEASE_SHA`).
+    pub build_cmd: String,
+    /// Repository-relative path produced by `build_cmd` to extract from the Runner and upload.
+    pub output_path: String,
+    /// Optional target OS constraint (`linux` | `macos`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os: Option<RunnerOs>,
+    /// Optional target CPU architecture (`arm64` | `x86_64`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arch: Option<RunnerArch>,
+    /// Optional MIME content type (defaults to `"application/octet-stream"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_type: Option<String>,
+}
+
+fn default_tag_prefix() -> String {
+    "v".to_string()
+}
+
+fn default_min_commits_since_last_tag() -> u32 {
+    1
+}
+
+/// Per-project declarative release pipeline configuration (`[release]`, ADR-0026, Fix #67).
+///
+/// The factory provides generic release machinery (eligibility pre-gates, clean-room consumer
+/// smoke tests, prebuilt binary extraction + `SHA256SUMS.txt`, host SSH-signed annotated tags,
+/// GitHub Release publication, and post-tag live verification); each project declares its own
+/// pipeline parameters here in host-owned `tsf.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ReleaseConfig {
+    /// Enable the generic release pipeline for this repository (default `false`).
+    #[serde(default)]
+    pub enabled: bool,
+    /// Publication strategy (default `"github_tag_release"`).
+    #[serde(default)]
+    pub strategy: ReleaseStrategy,
+    /// Tag prefix prepended to SemVer versions (default `"v"`).
+    #[serde(default = "default_tag_prefix")]
+    pub tag_prefix: String,
+    /// Repository-relative version manifest files (e.g., `["pkg/temporal/package.blood"]`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub version_files: Vec<String>,
+    /// Optional changelog path (e.g., `"CHANGELOG.md"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changelog_file: Option<String>,
+    /// Permit autonomous `patch` releases without human approval (default `true`).
+    #[serde(default = "default_true")]
+    pub allow_autonomous_patch: bool,
+    /// Permit autonomous `minor` releases without human approval (default `true`).
+    #[serde(default = "default_true")]
+    pub allow_autonomous_minor: bool,
+    /// Permit autonomous `prerelease` (`-rc.N`, `-alpha.N`) cuts without human approval (default `true`).
+    #[serde(default = "default_true")]
+    pub allow_autonomous_prerelease: bool,
+    /// Require explicit human approval (`--approve`) before cutting a `major` (`vX.0.0`) release (default `true`).
+    #[serde(default = "default_true")]
+    pub require_human_approval_for_major: bool,
+    /// Minimum number of commits ahead of the latest release tag before cutting a new release (default `1`).
+    #[serde(default = "default_min_commits_since_last_tag")]
+    pub min_commits_since_last_tag: u32,
+    /// Require passing host `PostMergeCheck` (`tsf/check`) on `base_branch` HEAD (default `true`).
+    #[serde(default = "default_true")]
+    pub require_clean_post_merge_check: bool,
+    /// Require green external CI (GitHub Actions) on `base_branch` HEAD (default `true`).
+    #[serde(default = "default_true")]
+    pub require_green_external_ci: bool,
+    /// Refuse releasing while any `[self_healing]` quarantine or `tsf:self-heal` ticket is open (default `true`).
+    #[serde(default = "default_true")]
+    pub require_zero_quarantines: bool,
+    /// Require `[governance]` audit clean on `base_branch` HEAD (default `true`).
+    #[serde(default = "default_true")]
+    pub require_governance_clean: bool,
+    /// Publish GitHub Release as draft (default `false`).
+    #[serde(default)]
+    pub draft: bool,
+    /// Ask GitHub to auto-append commit/PR notes (default `true`).
+    #[serde(default = "default_true")]
+    pub generate_github_notes: bool,
+    /// Optional prebuilt binary/archive artifacts built and attached with `SHA256SUMS.txt`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub artifacts: Vec<ReleaseArtifactSpec>,
+    /// Clean-room consumer smoke commands executed in a disposable Runner BEFORE tagging.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pre_tag_smoke_commands: Vec<String>,
+    /// Clean-room consumer smoke commands executed AFTER the tag & GitHub Release are live.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub post_tag_smoke_commands: Vec<String>,
+}
+
+impl Default for ReleaseConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            strategy: ReleaseStrategy::GithubTagRelease,
+            tag_prefix: default_tag_prefix(),
+            version_files: Vec::new(),
+            changelog_file: None,
+            allow_autonomous_patch: true,
+            allow_autonomous_minor: true,
+            allow_autonomous_prerelease: true,
+            require_human_approval_for_major: true,
+            min_commits_since_last_tag: default_min_commits_since_last_tag(),
+            require_clean_post_merge_check: true,
+            require_green_external_ci: true,
+            require_zero_quarantines: true,
+            require_governance_clean: true,
+            draft: false,
+            generate_github_notes: true,
+            artifacts: Vec::new(),
+            pre_tag_smoke_commands: Vec::new(),
+            post_tag_smoke_commands: Vec::new(),
+        }
+    }
+}
+
+impl ReleaseConfig {
+    pub fn effective_tag_prefix(&self) -> &str {
+        self.tag_prefix.trim()
     }
 }
 

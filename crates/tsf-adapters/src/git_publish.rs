@@ -20,7 +20,7 @@ use tsf_policy::mcp::{
 };
 
 use crate::git_mirror::{GitAuth, read_blob_from_git_dir};
-use crate::signing::{CommitMetadata, SigningError, SshCommitSigner};
+use crate::signing::{CommitMetadata, SigningError, SshCommitSigner, TagMetadata};
 
 /// Errors produced during host-side bundle validation, signing, and guarded push.
 #[derive(Debug, Error)]
@@ -2282,6 +2282,175 @@ pub fn squash_clean_signed_branch_in_mirror(
         new_base_sha: live_base_sha,
         squashed_commit_count: commits.len(),
         identical_diff_sha256,
+    })
+}
+
+/// Request to create an Ed25519 SSH-signed annotated release tag in the host bare mirror and push
+/// `refs/tags/<tag_name>` idempotently (ADR-0026, Fix #67).
+#[derive(Debug, Clone)]
+pub struct SignedTagPublishRequest {
+    pub mirror_path: PathBuf,
+    pub remote_url: String,
+    pub auth: GitAuth,
+    pub tag_name: String,
+    pub target_commit_sha: String,
+    pub tagger_name: String,
+    pub tagger_email: String,
+    pub timestamp_secs: i64,
+    pub message: String,
+}
+
+/// Result of pushing an Ed25519 SSH-signed annotated tag.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignedTagPublishResult {
+    pub tag_name: String,
+    pub tag_object_sha: String,
+    pub target_commit_sha: String,
+    pub already_pushed: bool,
+}
+
+/// List SemVer tags in `mirror_path` matching `tag_prefix`, sorted in ascending SemVer order.
+pub fn list_semver_tags_in_mirror(
+    mirror_path: &Path,
+    tag_prefix: &str,
+) -> Result<Vec<(tsf_policy::release_pipeline::SemverVersion, String)>, GitPublishError> {
+    if !mirror_path.exists() {
+        return Err(GitPublishError::MirrorNotFound(mirror_path.to_path_buf()));
+    }
+    let mut cmd = git_cmd(&GitAuth::None, false);
+    cmd.arg("--git-dir")
+        .arg(mirror_path)
+        .args(["tag", "--list"]);
+    let out = run_git_checked(cmd, "tag --list")?;
+    let mut tags: Vec<(tsf_policy::release_pipeline::SemverVersion, String)> = out
+        .lines()
+        .map(str::trim)
+        .filter(|t| !t.is_empty() && (tag_prefix.is_empty() || t.starts_with(tag_prefix)))
+        .filter_map(|t| {
+            tsf_policy::release_pipeline::SemverVersion::parse_with_prefix(t, tag_prefix)
+                .map(|v| (v, t.to_string()))
+        })
+        .collect();
+    tags.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(tags)
+}
+
+/// Count commits reachable from `head_rev` since `previous_tag` (or total commits on `head_rev`
+/// when `previous_tag` is `None`).
+pub fn count_commits_since_tag_in_mirror(
+    mirror_path: &Path,
+    previous_tag: Option<&str>,
+    head_rev: &str,
+) -> Result<usize, GitPublishError> {
+    if !mirror_path.exists() {
+        return Err(GitPublishError::MirrorNotFound(mirror_path.to_path_buf()));
+    }
+    let range = match previous_tag {
+        Some(tag) if !tag.trim().is_empty() => format!("{tag}..{head_rev}"),
+        _ => head_rev.to_string(),
+    };
+    let mut cmd = git_cmd(&GitAuth::None, false);
+    cmd.arg("--git-dir")
+        .arg(mirror_path)
+        .args(["rev-list", "--count", &range]);
+    let out = run_git_checked(cmd, "rev-list --count")?;
+    Ok(out.trim().parse::<usize>().unwrap_or(0))
+}
+
+/// Create an Ed25519 SSH-signed annotated Git tag in memory via [`SshCommitSigner`] and push
+/// `refs/tags/<tag_name>` idempotently (refusing if remote already has `<tag_name>` pointing to a
+/// different commit).
+pub fn publish_signed_annotated_tag(
+    req: &SignedTagPublishRequest,
+    signer: &SshCommitSigner,
+) -> Result<SignedTagPublishResult, GitPublishError> {
+    if !req.mirror_path.exists() {
+        return Err(GitPublishError::MirrorNotFound(req.mirror_path.clone()));
+    }
+    let clean_tag = req.tag_name.trim().trim_start_matches("refs/tags/");
+    let full_ref = format!("refs/tags/{clean_tag}");
+    let is_local = is_local_git_url(&req.remote_url);
+
+    // 1. Check remote idempotently via `ls-remote --refs` (+ dereferenced `^{}` for annotated tags).
+    let mut ls_cmd = git_cmd(&req.auth, is_local);
+    ls_cmd.arg("--git-dir").arg(&req.mirror_path).args([
+        "ls-remote",
+        &req.remote_url,
+        &full_ref,
+        &format!("{full_ref}^{{}}"),
+    ]);
+    let ls_out = run_git_checked(ls_cmd, "ls-remote release tag")?;
+    let mut remote_tag_sha: Option<String> = None;
+    let mut remote_peeled_sha: Option<String> = None;
+    for line in ls_out.lines() {
+        let mut parts = line.split_whitespace();
+        if let (Some(sha), Some(ref_name)) = (parts.next(), parts.next()) {
+            if ref_name == full_ref {
+                remote_tag_sha = Some(sha.to_string());
+            } else if ref_name == format!("{full_ref}^{{}}") {
+                remote_peeled_sha = Some(sha.to_string());
+            }
+        }
+    }
+    if let Some(existing_tag_sha) = remote_tag_sha {
+        let target_on_remote = remote_peeled_sha.as_deref().unwrap_or(&existing_tag_sha);
+        if target_on_remote == req.target_commit_sha {
+            return Ok(SignedTagPublishResult {
+                tag_name: clean_tag.to_string(),
+                tag_object_sha: existing_tag_sha,
+                target_commit_sha: req.target_commit_sha.clone(),
+                already_pushed: true,
+            });
+        }
+        return Err(GitPublishError::GitCommandFailed {
+            args: format!("push {full_ref}"),
+            stderr: format!(
+                "release tag '{clean_tag}' already exists on remote pointing to '{target_on_remote}' (expected '{}'); refusing to overwrite immutable release tag",
+                req.target_commit_sha
+            ),
+        });
+    }
+
+    // 2. Sign annotated tag object strictly in memory (zero private key on disk!).
+    let tag_object_sha = signer.write_signed_tag(
+        &req.mirror_path,
+        &TagMetadata {
+            object_sha: req.target_commit_sha.clone(),
+            tag_name: clean_tag.to_string(),
+            tagger_name: req.tagger_name.clone(),
+            tagger_email: req.tagger_email.clone(),
+            timestamp_secs: req.timestamp_secs,
+            tz: "+0000".into(),
+            message: req.message.clone(),
+        },
+    )?;
+
+    // 3. Push annotated tag ref (never `--force` on release tags!).
+    let mut push_cmd = git_cmd(&req.auth, is_local);
+    push_cmd.arg("--git-dir").arg(&req.mirror_path).args([
+        "push",
+        "--quiet",
+        &req.remote_url,
+        &format!("{tag_object_sha}:{full_ref}"),
+    ]);
+    run_git_checked(push_cmd, &format!("push signed release tag {clean_tag}"))?;
+
+    // 4. Update local bare mirror tag ref under sync lock.
+    {
+        let _sync_lock = crate::git_mirror::MirrorSyncLockGuard::acquire(&req.mirror_path).ok();
+        let _ = Command::new("git")
+            .arg("--git-dir")
+            .arg(&req.mirror_path)
+            .args(["update-ref", &full_ref, &tag_object_sha])
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .output();
+    }
+
+    Ok(SignedTagPublishResult {
+        tag_name: clean_tag.to_string(),
+        tag_object_sha,
+        target_commit_sha: req.target_commit_sha.clone(),
+        already_pushed: false,
     })
 }
 

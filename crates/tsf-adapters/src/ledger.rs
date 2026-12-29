@@ -611,6 +611,7 @@ impl RunsLedger {
         self.conn.execute_batch(SCHEMA_FORGEJO_ISSUE_LABELS_SQL)?;
         self.conn.execute_batch(SCHEMA_RUNNER_VM_OWNERSHIP_SQL)?;
         self.conn.execute_batch(SCHEMA_PROJECT_QUARANTINES_SQL)?;
+        self.conn.execute_batch(SCHEMA_LIBRARY_RELEASES_SQL)?;
         migrate_brake_publications_status_constraint_if_needed(&self.conn)?;
         migrate_base_check_cache_table_if_needed(&self.conn)?;
         crate::ledger_sessions::migrate_checkpoint_and_blocker_schemas_if_present(&self.conn)?;
@@ -3408,6 +3409,99 @@ impl RunsLedger {
         }
         Ok(out)
     }
+
+    // --- ADR-0026 (Fix #67): Generic library/SDK releases audit trail ---
+
+    pub fn upsert_library_release(&self, row: &LibraryReleaseRow) -> Result<(), LedgerError> {
+        let tx = ImmediateTx::begin(&self.conn)?;
+        let artifacts_json =
+            serde_json::to_string(&row.artifacts).unwrap_or_else(|_| "[]".into());
+        self.conn.execute(
+            "INSERT INTO library_releases (
+                release_id, project_id, repo, tag_name, version, target_sha, status,
+                release_url, artifacts_json, rationale, created_at_ms, updated_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+             ON CONFLICT(release_id) DO UPDATE SET
+                status = excluded.status,
+                release_url = COALESCE(excluded.release_url, release_url),
+                artifacts_json = excluded.artifacts_json,
+                rationale = excluded.rationale,
+                updated_at_ms = excluded.updated_at_ms",
+            params![
+                row.release_id,
+                row.project_id,
+                row.repo,
+                row.tag_name,
+                row.version,
+                row.target_sha,
+                row.status,
+                row.release_url,
+                artifacts_json,
+                row.rationale,
+                row.created_at_ms,
+                row.updated_at_ms,
+            ],
+        )?;
+        tx.commit()?;
+        self.bump_ui_change();
+        Ok(())
+    }
+
+    pub fn list_library_releases(
+        &self,
+        project_id: &str,
+        limit: usize,
+    ) -> Result<Vec<LibraryReleaseRow>, LedgerError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT release_id, project_id, repo, tag_name, version, target_sha, status,
+                    release_url, artifacts_json, rationale, created_at_ms, updated_at_ms
+               FROM library_releases
+              WHERE project_id = ?1
+              ORDER BY created_at_ms DESC
+              LIMIT ?2",
+        )?;
+        let rows = stmt
+            .query_map(params![project_id, limit as i64], |r| {
+                let artifacts_json: String = r.get(8)?;
+                let artifacts: Vec<String> =
+                    serde_json::from_str(&artifacts_json).unwrap_or_default();
+                Ok(LibraryReleaseRow {
+                    release_id: r.get(0)?,
+                    project_id: r.get(1)?,
+                    repo: r.get(2)?,
+                    tag_name: r.get(3)?,
+                    version: r.get(4)?,
+                    target_sha: r.get(5)?,
+                    status: r.get(6)?,
+                    release_url: r.get(7)?,
+                    artifacts,
+                    rationale: r.get(9)?,
+                    created_at_ms: r.get(10)?,
+                    updated_at_ms: r.get(11)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+}
+
+/// Durable library/SDK release execution record in `runs-ledger.db` (ADR-0026).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LibraryReleaseRow {
+    pub release_id: String,
+    pub project_id: String,
+    pub repo: String,
+    pub tag_name: String,
+    pub version: String,
+    pub target_sha: String,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release_url: Option<String>,
+    #[serde(default)]
+    pub artifacts: Vec<String>,
+    pub rationale: String,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
 }
 
 /// Durable project failure-cluster quarantine record persisted in `runs-ledger.db` (ADR-0025).
@@ -4282,6 +4376,25 @@ CREATE TABLE IF NOT EXISTS project_quarantines (
 );
 CREATE INDEX IF NOT EXISTS idx_project_quarantines_active
     ON project_quarantines(project_id, resolved_at_ms, expires_at_ms DESC);
+"#;
+
+const SCHEMA_LIBRARY_RELEASES_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS library_releases (
+    release_id      TEXT PRIMARY KEY,
+    project_id      TEXT NOT NULL,
+    repo            TEXT NOT NULL,
+    tag_name        TEXT NOT NULL,
+    version         TEXT NOT NULL,
+    target_sha      TEXT NOT NULL,
+    status          TEXT NOT NULL,
+    release_url     TEXT,
+    artifacts_json  TEXT NOT NULL,
+    rationale       TEXT NOT NULL,
+    created_at_ms   INTEGER NOT NULL,
+    updated_at_ms   INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_library_releases_project
+    ON library_releases(project_id, created_at_ms DESC);
 "#;
 
 fn upsert_run_conn(

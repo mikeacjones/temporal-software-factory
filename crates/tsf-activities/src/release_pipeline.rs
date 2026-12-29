@@ -1,0 +1,883 @@
+//! Generic factory-level library/SDK release pipeline executor driven by each repository's
+//! declarative `[release]` configuration in host-owned `tsf.toml` (ADR-0026, Fix #67).
+//!
+//! Works uniformly across Blood, Zig, Rust, Go, SwiftPM, and other ecosystems:
+//! 1. Deterministic preflight eligibility gate (green `PostMergeCheck`, green external CI, zero
+//!    active `[self_healing]` quarantines, clean `[governance]` audit, monotonic SemVer, and
+//!    channel approval policy).
+//! 2. Pre-tag clean-room consumer smoke tests (`pre_tag_smoke_commands`) inside a disposable
+//!    checkout before any tag is created.
+//! 3. Per-project prebuilt binary/archive builds (`[[release.artifacts]]`) + host `SHA256SUMS.txt`.
+//! 4. In-memory Ed25519 SSH-signed annotated tag (`vX.Y.Z`, attributed to the human operator,
+//!    zero `tsf-factory[bot]` signatures) + idempotent GitHub Release + asset uploads.
+//! 5. Post-tag live consumer smoke verification (`post_tag_smoke_commands`).
+
+use std::collections::BTreeMap;
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use tsf_adapters::crypto::sha256_hex;
+use tsf_adapters::git_mirror::{BareMirrorStore, GitAuth, MirrorSyncRequest};
+use tsf_adapters::git_publish::{
+    SignedTagPublishRequest, count_commits_since_tag_in_mirror, list_semver_tags_in_mirror,
+    publish_signed_annotated_tag,
+};
+use tsf_adapters::github::{
+    CreateGitHubReleaseRequest, GitHubAppClient, GitHubReleaseInfo, HumanSurface,
+};
+use tsf_adapters::keychain::SecretStore;
+use tsf_adapters::ledger::{LibraryReleaseRow, RunsLedger};
+use tsf_adapters::signing::SshCommitSigner;
+use tsf_adapters::time::{current_unix_ms, current_unix_secs};
+use tsf_policy::config::{ReleaseArtifactSpec, RepoConfig};
+use tsf_policy::external_ci::{ExternalCiEvaluation, evaluate_external_ci};
+use tsf_policy::governance::{GovernanceAuditInput, evaluate_governance_audit};
+pub use tsf_policy::release_pipeline::ExecuteLibraryReleaseOutcome;
+use tsf_policy::release_pipeline::{
+    ReleaseEligibilityInput, ReleaseEligibilityOutcome, ReleaseProposal,
+    evaluate_release_eligibility, render_release_notes_markdown, render_sha256sums,
+};
+
+struct ScratchDirGuard(PathBuf);
+
+impl ScratchDirGuard {
+    fn create() -> Result<Self, String> {
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "tsf-release-{}-{}-{seq}",
+            std::process::id(),
+            current_unix_ms()
+        ));
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| format!("failed creating release scratch dir '{}': {e}", dir.display()))?;
+        Ok(Self(dir))
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for ScratchDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Result of running one clean-room smoke command or artifact build step.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReleaseStepOutput {
+    pub exit_code: i32,
+    pub combined_output: String,
+    pub extracted_artifact_bytes: Option<Vec<u8>>,
+}
+
+/// Pluggable runner seam executing per-project smoke tests and prebuilt binary builds in an
+/// isolated checkout of `target_sha` (production uses disposable Docker/local scratch checkouts;
+/// unit tests use hermetic recorders).
+pub trait ReleaseStepRunner: Send + Sync {
+    #[allow(clippy::too_many_arguments)]
+    fn run_release_command<'a>(
+        &'a self,
+        mirror_path: &'a Path,
+        target_sha: &'a str,
+        command: &'a str,
+        env_vars: &'a BTreeMap<String, String>,
+        extract_output_path: Option<&'a str>,
+        artifact_spec: Option<&'a ReleaseArtifactSpec>,
+    ) -> Pin<Box<dyn Future<Output = Result<ReleaseStepOutput, String>> + Send + 'a>>;
+}
+
+/// Default isolated scratch-checkout runner executing per-project smoke & artifact build commands
+/// in an ephemeral temp directory cloned from the host bare mirror (cleaned up automatically on drop).
+#[derive(Debug, Default)]
+pub struct ScratchCheckoutReleaseRunner {
+    /// Optional Docker image tag (e.g. `tsf-linux-runner@sha256:...`) for running commands inside
+    /// an ephemeral Linux container when configured.
+    pub docker_image: Option<String>,
+}
+
+impl ScratchCheckoutReleaseRunner {
+    pub fn new(docker_image: Option<String>) -> Self {
+        Self { docker_image }
+    }
+}
+
+impl ReleaseStepRunner for ScratchCheckoutReleaseRunner {
+    fn run_release_command<'a>(
+        &'a self,
+        mirror_path: &'a Path,
+        target_sha: &'a str,
+        command: &'a str,
+        env_vars: &'a BTreeMap<String, String>,
+        extract_output_path: Option<&'a str>,
+        _artifact_spec: Option<&'a ReleaseArtifactSpec>,
+    ) -> Pin<Box<dyn Future<Output = Result<ReleaseStepOutput, String>> + Send + 'a>> {
+        Box::pin(async move {
+            let tmp = ScratchDirGuard::create()?;
+            let work = tmp.path().join("repo");
+            let clone_out = Command::new("git")
+                .args(["clone", "--quiet", "--no-checkout"])
+                .arg(mirror_path)
+                .arg(&work)
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .output()
+                .map_err(|e| format!("git clone release scratch failed: {e}"))?;
+            if !clone_out.status.success() {
+                return Err(format!(
+                    "git clone release scratch failed: {}",
+                    String::from_utf8_lossy(&clone_out.stderr).trim()
+                ));
+            }
+            let co_out = Command::new("git")
+                .arg("-C")
+                .arg(&work)
+                .args(["checkout", "--quiet", "--detach", target_sha])
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .output()
+                .map_err(|e| format!("git checkout {target_sha} failed: {e}"))?;
+            if !co_out.status.success() {
+                return Err(format!(
+                    "git checkout {target_sha} failed: {}",
+                    String::from_utf8_lossy(&co_out.stderr).trim()
+                ));
+            }
+
+            let out = if let Some(ref image) = self.docker_image {
+                let mut cmd = Command::new("docker");
+                cmd.args(["run", "--rm", "-w", "/workspace/repo", "-v"]);
+                cmd.arg(format!("{}:/workspace/repo", work.display()));
+                for (k, v) in env_vars {
+                    cmd.arg("-e").arg(format!("{k}={v}"));
+                }
+                cmd.arg(image);
+                cmd.args(["bash", "-lc", command]);
+                cmd.output()
+                    .map_err(|e| format!("docker release step failed: {e}"))?
+            } else {
+                let mut cmd = Command::new("bash");
+                cmd.args(["-lc", command]).current_dir(&work);
+                for (k, v) in env_vars {
+                    cmd.env(k, v);
+                }
+                cmd.output()
+                    .map_err(|e| format!("bash release step failed: {e}"))?
+            };
+
+            let exit_code = out.status.code().unwrap_or(-1);
+            let mut combined = String::from_utf8_lossy(&out.stdout).to_string();
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            if !stderr.is_empty() {
+                if !combined.is_empty() && !combined.ends_with('\n') {
+                    combined.push('\n');
+                }
+                combined.push_str(&stderr);
+            }
+
+            let extracted_artifact_bytes = if exit_code == 0
+                && let Some(rel_path) = extract_output_path
+            {
+                let full_path = work.join(rel_path.trim().trim_start_matches("./"));
+                let bytes = std::fs::read(&full_path).map_err(|e| {
+                    format!(
+                        "release artifact '{rel_path}' was not produced at '{}': {e}",
+                        full_path.display()
+                    )
+                })?;
+                Some(bytes)
+            } else {
+                None
+            };
+
+            Ok(ReleaseStepOutput {
+                exit_code,
+                combined_output: combined,
+                extracted_artifact_bytes,
+            })
+        })
+    }
+}
+
+/// Pluggable GitHub Release & CI publication surface (implemented by [`GitHubAppClient`]).
+pub trait LibraryReleaseGitHubSurface: Send + Sync {
+    fn check_external_ci_green<'a>(
+        &'a self,
+        owner: &'a str,
+        repo: &'a str,
+        head_sha: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<bool, String>> + Send + 'a>>;
+
+    fn count_open_self_heal_issues<'a>(
+        &'a self,
+        owner: &'a str,
+        repo: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<usize, String>> + Send + 'a>>;
+
+    fn mint_tag_push_token<'a>(
+        &'a self,
+        owner: &'a str,
+        repo: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<GitAuth, String>> + Send + 'a>>;
+
+    fn create_or_get_release<'a>(
+        &'a self,
+        owner: &'a str,
+        repo: &'a str,
+        req: &'a CreateGitHubReleaseRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<GitHubReleaseInfo, String>> + Send + 'a>>;
+
+    fn upload_release_asset<'a>(
+        &'a self,
+        owner: &'a str,
+        repo: &'a str,
+        upload_url_template: &'a str,
+        asset_name: &'a str,
+        content_type: &'a str,
+        bytes: Vec<u8>,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>>;
+}
+
+impl LibraryReleaseGitHubSurface for GitHubAppClient {
+    fn check_external_ci_green<'a>(
+        &'a self,
+        owner: &'a str,
+        repo: &'a str,
+        head_sha: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<bool, String>> + Send + 'a>> {
+        Box::pin(async move {
+            let items = self
+                .list_external_ci_checks_for_ref(owner, repo, head_sha)
+                .await
+                .map_err(|e| format!("list_external_ci_checks_for_ref failed: {e}"))?;
+            let eval = evaluate_external_ci(&items);
+            Ok(matches!(
+                eval,
+                ExternalCiEvaluation::AllGreen { .. } | ExternalCiEvaluation::NoExternalChecks
+            ))
+        })
+    }
+
+    fn count_open_self_heal_issues<'a>(
+        &'a self,
+        owner: &'a str,
+        repo: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<usize, String>> + Send + 'a>> {
+        Box::pin(async move {
+            let issues = self
+                .list_repo_issues_detailed(owner, repo)
+                .await
+                .map_err(|e| format!("list_repo_issues_detailed failed: {e}"))?;
+            Ok(issues
+                .iter()
+                .filter(|i| {
+                    i.state.eq_ignore_ascii_case("open")
+                        && i.labels
+                            .iter()
+                            .any(|l| l.eq_ignore_ascii_case(tsf_policy::self_healing::SELF_HEAL_LABEL))
+                })
+                .count())
+        })
+    }
+
+    fn mint_tag_push_token<'a>(
+        &'a self,
+        owner: &'a str,
+        repo: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<GitAuth, String>> + Send + 'a>> {
+        Box::pin(async move {
+            let tok = self
+                .mint_contents_write_token(owner, repo)
+                .await
+                .map_err(|e| format!("mint_contents_write_token failed: {e}"))?;
+            Ok(GitAuth::HttpsBearerToken(tok))
+        })
+    }
+
+    fn create_or_get_release<'a>(
+        &'a self,
+        owner: &'a str,
+        repo: &'a str,
+        req: &'a CreateGitHubReleaseRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<GitHubReleaseInfo, String>> + Send + 'a>> {
+        Box::pin(async move {
+            self.create_or_get_github_release(owner, repo, req)
+                .await
+                .map_err(|e| format!("create_or_get_github_release failed: {e}"))
+        })
+    }
+
+    fn upload_release_asset<'a>(
+        &'a self,
+        owner: &'a str,
+        repo: &'a str,
+        upload_url_template: &'a str,
+        asset_name: &'a str,
+        content_type: &'a str,
+        bytes: Vec<u8>,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(async move {
+            self.upload_github_release_asset(
+                owner,
+                repo,
+                upload_url_template,
+                asset_name,
+                content_type,
+                bytes,
+            )
+            .await
+            .map(|_| ())
+            .map_err(|e| format!("upload_github_release_asset('{asset_name}') failed: {e}"))
+        })
+    }
+}
+
+/// Input to execute the generic release pipeline for an enrolled repository.
+#[derive(Debug, Clone)]
+pub struct ExecuteLibraryReleaseInput {
+    pub project_id: String,
+    pub owner: String,
+    pub repo: String,
+    pub proposal: ReleaseProposal,
+    pub human_approved: bool,
+    pub dry_run: bool,
+    /// Optional local/custom git remote URL override (defaults to `https://github.com/{owner}/{repo}.git`).
+    pub remote_url_override: Option<String>,
+    /// Skip remote mirror fetch when mirror is already synced (useful in hermetic tests).
+    pub skip_mirror_sync: bool,
+}
+
+/// Configuration for [`LiveLibraryReleaseExecutor`].
+pub struct LiveLibraryReleaseConfig {
+    pub state_dir: PathBuf,
+    pub ledger: Arc<Mutex<RunsLedger>>,
+    pub secret_store: Arc<dyn SecretStore>,
+    pub signing_key_account: String,
+    pub committer_name: String,
+    pub committer_email: String,
+    pub github: Arc<dyn LibraryReleaseGitHubSurface>,
+    pub step_runner: Arc<dyn ReleaseStepRunner>,
+}
+
+/// Generic host-side release pipeline executor (ADR-0026, Fix #67).
+pub struct LiveLibraryReleaseExecutor {
+    cfg: LiveLibraryReleaseConfig,
+}
+
+impl LiveLibraryReleaseExecutor {
+    pub fn new(cfg: LiveLibraryReleaseConfig) -> Self {
+        Self { cfg }
+    }
+
+    fn load_signer(&self) -> Result<SshCommitSigner, String> {
+        let pem = self
+            .cfg
+            .secret_store
+            .read_secret(&self.cfg.signing_key_account)
+            .map_err(|e| {
+                format!(
+                    "failed reading SSH signing key '{}': {e}",
+                    self.cfg.signing_key_account
+                )
+            })?;
+        let pem_str = std::str::from_utf8(pem.as_slice())
+            .map_err(|e| format!("SSH signing key is not valid UTF-8: {e}"))?;
+        SshCommitSigner::from_openssh_pem(pem_str)
+            .map_err(|e| format!("invalid Ed25519 SSH signing key: {e}"))
+    }
+
+    /// Execute the full deterministic 5-stage library/SDK release pipeline.
+    pub async fn execute(
+        &self,
+        input: ExecuteLibraryReleaseInput,
+    ) -> Result<ExecuteLibraryReleaseOutcome, String> {
+        let now_ms = current_unix_ms();
+        let now_secs = current_unix_secs() as i64;
+        let repo_slug = format!("{}/{}", input.owner, input.repo);
+        let mirrors = BareMirrorStore::in_state_dir(&self.cfg.state_dir);
+        let mirror_path = mirrors
+            .repo_mirror_path(&input.owner, &input.repo)
+            .map_err(|e| format!("invalid mirror path: {e}"))?;
+        let remote_url = input
+            .remote_url_override
+            .clone()
+            .unwrap_or_else(|| format!("https://github.com/{}/{}.git", input.owner, input.repo));
+        let is_local_remote = remote_url.starts_with('/')
+            || remote_url.starts_with("./")
+            || remote_url.starts_with("../")
+            || remote_url.starts_with("file://");
+
+        // 1. Sync mirror (unless skipped) and resolve base_branch HEAD + RepoConfig.
+        let auth = if is_local_remote {
+            GitAuth::None
+        } else {
+            self.cfg
+                .github
+                .mint_tag_push_token(&input.owner, &input.repo)
+                .await?
+        };
+        if !input.skip_mirror_sync {
+            let sync_res = mirrors.sync_repo(&MirrorSyncRequest {
+                owner: input.owner.clone(),
+                repo: input.repo.clone(),
+                remote_url: remote_url.clone(),
+                auth: auth.clone(),
+                extra_refspecs: vec!["refs/tags/*:refs/tags/*".into()],
+                target_rev: None,
+            });
+            if let Err(err) = sync_res {
+                return Err(format!("mirror sync failed for {repo_slug}: {err}"));
+            }
+        }
+
+        let repo_cfg = mirrors
+            .read_blob(&input.owner, &input.repo, "HEAD", ".tsf.toml")
+            .ok()
+            .flatten()
+            .and_then(|b| String::from_utf8(b).ok())
+            .and_then(|raw| RepoConfig::from_toml_str(&raw).ok())
+            .ok_or_else(|| {
+                format!(
+                    "unable to load tsf.toml for '{repo_slug}' (ensure host-owned or repo .tsf.toml exists)"
+                )
+            })?;
+
+        let base_branch = &repo_cfg.git.base_branch;
+        let head_sha = resolve_branch_head_sha(&mirror_path, base_branch)?;
+
+        // 2. Gather deterministic eligibility inputs.
+        let semver_tags =
+            list_semver_tags_in_mirror(&mirror_path, repo_cfg.release.effective_tag_prefix())
+                .map_err(|e| format!("list_semver_tags_in_mirror failed: {e}"))?;
+        let latest_tag = semver_tags.last().cloned();
+        let commits_since_last_tag = count_commits_since_tag_in_mirror(
+            &mirror_path,
+            latest_tag.as_ref().map(|(_, t)| t.as_str()),
+            &head_sha,
+        )
+        .map_err(|e| format!("count_commits_since_tag_in_mirror failed: {e}"))?;
+
+        let (post_merge_check_passed, active_quarantine_exists) = {
+            let guard = self.cfg.ledger.lock().expect("poisoned RunsLedger mutex");
+            let has_passing_base_check = guard
+                .list_runs(&tsf_adapters::ledger::RunListFilter {
+                    project_id: Some(input.project_id.clone()),
+                    task: Some("check-base".into()),
+                    limit: Some(20),
+                    ..Default::default()
+                })
+                .ok()
+                .is_some_and(|runs| {
+                    runs.iter().any(|r| {
+                        r.head_sha.as_deref() == Some(head_sha.as_str())
+                            && r.fault_code.is_none()
+                    })
+                })
+                || guard
+                    .list_runs(&tsf_adapters::ledger::RunListFilter {
+                        project_id: Some(input.project_id.clone()),
+                        task: Some("check".into()),
+                        limit: Some(50),
+                        ..Default::default()
+                    })
+                    .ok()
+                    .is_some_and(|runs| {
+                        runs.iter().any(|r| {
+                            r.head_sha.as_deref() == Some(head_sha.as_str())
+                                && r.fault_code.is_none()
+                        })
+                    });
+            let active_q = guard
+                .active_project_quarantine(&input.project_id, now_ms)
+                .ok()
+                .flatten()
+                .is_some();
+            (has_passing_base_check, active_q)
+        };
+
+        let external_ci_passed = if repo_cfg.release.require_green_external_ci {
+            self.cfg
+                .github
+                .check_external_ci_green(&input.owner, &input.repo, &head_sha)
+                .await?
+        } else {
+            true
+        };
+        let open_self_heal_issues = if repo_cfg.release.require_zero_quarantines {
+            self.cfg
+                .github
+                .count_open_self_heal_issues(&input.owner, &input.repo)
+                .await
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        let governance_clean = if repo_cfg.release.require_governance_clean
+            && repo_cfg.governance.is_active()
+        {
+            let notices_file_content = repo_cfg
+                .governance
+                .notices_file
+                .as_deref()
+                .and_then(|p| {
+                    mirrors
+                        .read_blob(&input.owner, &input.repo, &head_sha, p)
+                        .ok()
+                        .flatten()
+                })
+                .and_then(|b| String::from_utf8(b).ok());
+            let ci_workflow_content = if repo_cfg.governance.enforce_ci_parity {
+                mirrors
+                    .read_blob(
+                        &input.owner,
+                        &input.repo,
+                        &head_sha,
+                        repo_cfg.governance.effective_ci_parity_workflow_path(),
+                    )
+                    .ok()
+                    .flatten()
+                    .and_then(|b| String::from_utf8(b).ok())
+            } else {
+                None
+            };
+            let audit = evaluate_governance_audit(
+                &GovernanceAuditInput {
+                    changed_paths: Vec::new(),
+                    modified_manifests: Vec::new(),
+                    notices_file_content,
+                    checks: repo_cfg.checks.clone(),
+                    ci_workflow_content,
+                },
+                &repo_cfg.governance,
+            );
+            audit.is_ok()
+        } else {
+            true
+        };
+
+        let eligibility = evaluate_release_eligibility(
+            &input.proposal,
+            &ReleaseEligibilityInput {
+                latest_version: latest_tag.map(|(v, _)| v),
+                commits_since_last_tag,
+                head_sha: head_sha.clone(),
+                post_merge_check_passed,
+                external_ci_passed,
+                active_quarantine_exists,
+                governance_clean,
+                open_self_heal_issues,
+                human_approved: input.human_approved,
+            },
+            &repo_cfg.release,
+        );
+
+        let (target_version, tag_name, is_prerelease) = match eligibility {
+            ReleaseEligibilityOutcome::NoReleaseNeeded { reason } => {
+                return Ok(ExecuteLibraryReleaseOutcome::NoReleaseNeeded { reason });
+            }
+            ReleaseEligibilityOutcome::Blocked { reasons } => {
+                return Ok(ExecuteLibraryReleaseOutcome::Blocked { reasons });
+            }
+            ReleaseEligibilityOutcome::RequiresHumanApproval {
+                target_version,
+                tag_name,
+                reason,
+            } => {
+                let row = LibraryReleaseRow {
+                    release_id: format!("rel-{}-{tag_name}", input.project_id),
+                    project_id: input.project_id.clone(),
+                    repo: repo_slug,
+                    tag_name: tag_name.clone(),
+                    version: target_version.to_string(),
+                    target_sha: head_sha.clone(),
+                    status: "awaiting_human_approval".into(),
+                    release_url: None,
+                    artifacts: Vec::new(),
+                    rationale: format!("{} ({reason})", input.proposal.rationale),
+                    created_at_ms: now_ms,
+                    updated_at_ms: now_ms,
+                };
+                let guard = self.cfg.ledger.lock().expect("poisoned RunsLedger mutex");
+                let _ = guard.upsert_library_release(&row);
+                return Ok(ExecuteLibraryReleaseOutcome::AwaitingHumanApproval {
+                    tag_name,
+                    version: target_version.to_string(),
+                    target_sha: head_sha,
+                    reason,
+                });
+            }
+            ReleaseEligibilityOutcome::Approved {
+                target_version,
+                tag_name,
+                is_prerelease,
+            } => (target_version, tag_name, is_prerelease),
+        };
+
+        if input.dry_run {
+            return Ok(ExecuteLibraryReleaseOutcome::DryRunApproved {
+                tag_name,
+                version: target_version.to_string(),
+                target_sha: head_sha,
+                is_prerelease,
+                commits_since_last_tag,
+                artifact_count: repo_cfg.release.artifacts.len(),
+                pre_tag_smoke_count: repo_cfg.release.pre_tag_smoke_commands.len(),
+                post_tag_smoke_count: repo_cfg.release.post_tag_smoke_commands.len(),
+            });
+        }
+
+        let release_id = format!("rel-{}-{tag_name}", input.project_id);
+        let version_str = target_version.to_string();
+        let mut base_env = BTreeMap::new();
+        base_env.insert("TSF_RELEASE_TAG".into(), tag_name.clone());
+        base_env.insert("TSF_RELEASE_VERSION".into(), version_str.clone());
+        base_env.insert("TSF_RELEASE_SHA".into(), head_sha.clone());
+        base_env.insert("TSF_RELEASE_REPO".into(), repo_slug.clone());
+        base_env.insert("TSF_RELEASE_LIVE".into(), "0".into());
+
+        // 3. Stage 2: Pre-tag clean-room consumer smoke tests (MUST pass before any tag is pushed!).
+        for smoke_cmd in &repo_cfg.release.pre_tag_smoke_commands {
+            let res = self
+                .cfg
+                .step_runner
+                .run_release_command(&mirror_path, &head_sha, smoke_cmd, &base_env, None, None)
+                .await?;
+            if res.exit_code != 0 {
+                let row = LibraryReleaseRow {
+                    release_id,
+                    project_id: input.project_id,
+                    repo: repo_slug,
+                    tag_name: tag_name.clone(),
+                    version: version_str,
+                    target_sha: head_sha,
+                    status: "pre_smoke_failed".into(),
+                    release_url: None,
+                    artifacts: Vec::new(),
+                    rationale: format!("pre-tag smoke failed ({smoke_cmd})"),
+                    created_at_ms: now_ms,
+                    updated_at_ms: current_unix_ms(),
+                };
+                let guard = self.cfg.ledger.lock().expect("poisoned RunsLedger mutex");
+                let _ = guard.upsert_library_release(&row);
+                return Ok(ExecuteLibraryReleaseOutcome::PreSmokeFailed {
+                    tag_name,
+                    command: smoke_cmd.clone(),
+                    exit_code: res.exit_code,
+                    output: res.combined_output,
+                });
+            }
+        }
+
+        // 4. Stage 3: Build per-project prebuilt binary/archive artifacts + compute SHA-256 digests.
+        struct BuiltArtifact {
+            name: String,
+            content_type: String,
+            bytes: Vec<u8>,
+            sha256: String,
+        }
+        let mut built_artifacts = Vec::with_capacity(repo_cfg.release.artifacts.len());
+        for spec in &repo_cfg.release.artifacts {
+            let res = self
+                .cfg
+                .step_runner
+                .run_release_command(
+                    &mirror_path,
+                    &head_sha,
+                    &spec.build_cmd,
+                    &base_env,
+                    Some(spec.output_path.as_str()),
+                    Some(spec),
+                )
+                .await?;
+            if res.exit_code != 0 {
+                return Ok(ExecuteLibraryReleaseOutcome::ArtifactBuildFailed {
+                    tag_name,
+                    artifact_name: spec.name.clone(),
+                    exit_code: res.exit_code,
+                    output: res.combined_output,
+                });
+            }
+            let bytes = res.extracted_artifact_bytes.ok_or_else(|| {
+                format!(
+                    "artifact '{}' build exited 0 but returned no bytes from '{}'",
+                    spec.name, spec.output_path
+                )
+            })?;
+            let sha256 = sha256_hex(&bytes);
+            built_artifacts.push(BuiltArtifact {
+                name: spec.name.clone(),
+                content_type: spec
+                    .content_type
+                    .clone()
+                    .unwrap_or_else(|| "application/octet-stream".into()),
+                bytes,
+                sha256,
+            });
+        }
+
+        // 5. Stage 4: Host Ed25519 SSH-signed annotated tag + GitHub Release + asset uploads.
+        let signer = self.load_signer()?;
+        let tag_result = publish_signed_annotated_tag(
+            &SignedTagPublishRequest {
+                mirror_path: mirror_path.clone(),
+                remote_url: remote_url.clone(),
+                auth,
+                tag_name: tag_name.clone(),
+                target_commit_sha: head_sha.clone(),
+                tagger_name: self.cfg.committer_name.clone(),
+                tagger_email: self.cfg.committer_email.clone(),
+                timestamp_secs: now_secs,
+                message: format!("Release {tag_name}\n\n{}\n", input.proposal.rationale.trim()),
+            },
+            &signer,
+        )
+        .map_err(|e| format!("publish_signed_annotated_tag failed: {e}"))?;
+
+        let checksum_pairs: Vec<(String, String)> = built_artifacts
+            .iter()
+            .map(|a| (a.name.clone(), a.sha256.clone()))
+            .collect();
+        let notes_md = render_release_notes_markdown(
+            &tag_name,
+            input.proposal.release_notes_md.as_deref().unwrap_or(""),
+            &checksum_pairs,
+        );
+        let release_info = self
+            .cfg
+            .github
+            .create_or_get_release(
+                &input.owner,
+                &input.repo,
+                &CreateGitHubReleaseRequest {
+                    tag_name: tag_name.clone(),
+                    target_commitish: head_sha.clone(),
+                    name: tag_name.clone(),
+                    body: notes_md,
+                    draft: repo_cfg.release.draft,
+                    prerelease: is_prerelease,
+                    generate_release_notes: repo_cfg.release.generate_github_notes,
+                },
+            )
+            .await?;
+
+        let mut uploaded_assets = Vec::new();
+        for art in &built_artifacts {
+            self.cfg
+                .github
+                .upload_release_asset(
+                    &input.owner,
+                    &input.repo,
+                    &release_info.upload_url,
+                    &art.name,
+                    &art.content_type,
+                    art.bytes.clone(),
+                )
+                .await?;
+            uploaded_assets.push(art.name.clone());
+        }
+        if !checksum_pairs.is_empty() {
+            let sums_txt = render_sha256sums(&checksum_pairs);
+            self.cfg
+                .github
+                .upload_release_asset(
+                    &input.owner,
+                    &input.repo,
+                    &release_info.upload_url,
+                    "SHA256SUMS.txt",
+                    "text/plain; charset=utf-8",
+                    sums_txt.into_bytes(),
+                )
+                .await?;
+            uploaded_assets.push("SHA256SUMS.txt".into());
+        }
+
+        // 6. Stage 5: Post-tag live consumer smoke verification.
+        let mut live_env = base_env;
+        live_env.insert("TSF_RELEASE_LIVE".into(), "1".into());
+        let mut post_smoke_verified = true;
+        let mut post_smoke_warning = None;
+        for post_cmd in &repo_cfg.release.post_tag_smoke_commands {
+            let res = self
+                .cfg
+                .step_runner
+                .run_release_command(&mirror_path, &head_sha, post_cmd, &live_env, None, None)
+                .await?;
+            if res.exit_code != 0 {
+                post_smoke_verified = false;
+                post_smoke_warning = Some(format!(
+                    "post-tag smoke command '{post_cmd}' exited {}: {}",
+                    res.exit_code,
+                    res.combined_output.trim()
+                ));
+                break;
+            }
+        }
+
+        let final_status = if post_smoke_verified {
+            "verified"
+        } else {
+            "post_smoke_failed"
+        };
+        let row = LibraryReleaseRow {
+            release_id,
+            project_id: input.project_id,
+            repo: repo_slug,
+            tag_name: tag_name.clone(),
+            version: version_str.clone(),
+            target_sha: head_sha.clone(),
+            status: final_status.into(),
+            release_url: Some(release_info.html_url.clone()),
+            artifacts: uploaded_assets.clone(),
+            rationale: input.proposal.rationale,
+            created_at_ms: now_ms,
+            updated_at_ms: current_unix_ms(),
+        };
+        {
+            let guard = self.cfg.ledger.lock().expect("poisoned RunsLedger mutex");
+            let _ = guard.upsert_library_release(&row);
+        }
+
+        Ok(ExecuteLibraryReleaseOutcome::Published {
+            tag_name,
+            version: version_str,
+            target_sha: head_sha,
+            tag_object_sha: tag_result.tag_object_sha,
+            release_url: release_info.html_url,
+            is_prerelease,
+            uploaded_assets,
+            post_smoke_verified,
+            post_smoke_warning,
+        })
+    }
+}
+
+fn resolve_branch_head_sha(mirror_path: &Path, base_branch: &str) -> Result<String, String> {
+    let candidates = [
+        format!("refs/remotes/origin/{base_branch}"),
+        format!("refs/heads/{base_branch}"),
+        "HEAD".to_string(),
+    ];
+    for ref_name in candidates {
+        let out = Command::new("git")
+            .arg("--git-dir")
+            .arg(mirror_path)
+            .args(["rev-parse", "--verify", "--quiet", &ref_name])
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .output()
+            .map_err(|e| format!("git rev-parse {ref_name} failed: {e}"))?;
+        if out.status.success() {
+            let sha = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Ok(sha);
+            }
+        }
+    }
+    Err(format!(
+        "could not resolve commit SHA for base branch '{base_branch}' in '{}'",
+        mirror_path.display()
+    ))
+}

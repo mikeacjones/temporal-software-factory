@@ -97,6 +97,61 @@ pub enum ReleaseCommands {
 
     /// Restage an existing release version (`generation += 1`) after `main` advances.
     Restage(ReleaseRestageArgs),
+
+    /// Execute the generic per-project `[release]` pipeline (eligibility gates, pre-tag smoke,
+    /// prebuilt artifacts + SHA256SUMS, SSH-signed tag, GitHub Release, post-tag smoke, ADR-0026).
+    Cut(ReleaseCutArgs),
+
+    /// List durable library/SDK release records persisted in `runs-ledger.db` (ADR-0026).
+    History(ReleaseHistoryArgs),
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct ReleaseCutArgs {
+    /// Enrolled Project ID (e.g. `temporal-sdk-blood`).
+    pub project: String,
+
+    /// SemVer bump kind (`patch`, `minor`, `major`, `prerelease`).
+    #[arg(long, default_value = "minor")]
+    pub bump: String,
+
+    /// Optional prerelease channel (`rc`, `alpha`, `beta`) when `--bump prerelease`.
+    #[arg(long)]
+    pub prerelease: Option<String>,
+
+    /// Human-readable release rationale.
+    #[arg(long, default_value = "Cut release via generic [release] pipeline")]
+    pub rationale: String,
+
+    /// Markdown release notes body.
+    #[arg(long)]
+    pub notes: Option<String>,
+
+    /// Explicit human approval for human-gated channels (e.g. `major` / `v1.0.0`).
+    #[arg(long)]
+    pub approve: bool,
+
+    /// Evaluate all eligibility gates without tagging or publishing.
+    #[arg(long)]
+    pub dry_run: bool,
+
+    /// Emit machine-readable JSON output.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct ReleaseHistoryArgs {
+    /// Enrolled Project ID.
+    pub project: String,
+
+    /// Maximum rows to return.
+    #[arg(long, default_value_t = 20)]
+    pub limit: usize,
+
+    /// Emit machine-readable JSON output.
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[derive(Debug, Clone, Args)]
@@ -202,12 +257,17 @@ pub struct ReleaseStatusReport {
     pub entries: Vec<ReleaseStatusEntry>,
 }
 
-/// Dispatch `tsf ctl release {stage, status, restage}`.
+/// Dispatch `tsf ctl release {stage, status, restage, cut, history}`.
 pub async fn run_ctl_release(args: ReleaseArgs) -> Result<(), ReleaseCliError> {
     let state_dir = match args.state_dir {
         Some(dir) => dir,
         None => default_state_dir().map_err(|e| ReleaseCliError::StateDir(e.to_string()))?,
     };
+    match &args.command {
+        ReleaseCommands::Cut(cut) => return run_ctl_release_cut(&state_dir, cut).await,
+        ReleaseCommands::History(hist) => return run_ctl_release_history(&state_dir, hist),
+        _ => {}
+    }
     let client = connect_temporal_client(
         args.address.as_deref(),
         args.namespace.as_deref(),
@@ -228,7 +288,155 @@ pub async fn run_ctl_release(args: ReleaseArgs) -> Result<(), ReleaseCliError> {
             let report = dispatch_release_restage(&client, &state_dir, &restage).await?;
             emit_dispatch_report(&report, restage.json)
         }
+        ReleaseCommands::Cut(_) | ReleaseCommands::History(_) => unreachable!(),
     }
+}
+
+async fn run_ctl_release_cut(
+    state_dir: &Path,
+    args: &ReleaseCutArgs,
+) -> Result<(), ReleaseCliError> {
+    use std::sync::{Arc, Mutex};
+    use tsf_activities::release_pipeline::{
+        ExecuteLibraryReleaseInput, LiveLibraryReleaseConfig, LiveLibraryReleaseExecutor,
+        ScratchCheckoutReleaseRunner,
+    };
+    use tsf_adapters::github::GitHubAppClient;
+    use tsf_adapters::keychain::{FactoryKeychain, SecretStore};
+    use tsf_policy::config::HostConfig;
+    use tsf_policy::release_pipeline::{
+        ReleaseBumpKind, ReleaseProposal, ReleaseStewardAction,
+    };
+
+    let bump = match args.bump.trim().to_ascii_lowercase().as_str() {
+        "patch" => ReleaseBumpKind::Patch,
+        "minor" => ReleaseBumpKind::Minor,
+        "major" => ReleaseBumpKind::Major,
+        "prerelease" => ReleaseBumpKind::Prerelease,
+        other => {
+            return Err(ReleaseCliError::InvalidArgument(format!(
+                "--bump '{other}' must be 'patch', 'minor', 'major', or 'prerelease'"
+            )));
+        }
+    };
+
+    let host_raw = fs::read_to_string(state_dir.join("host.toml"))?;
+    let host_cfg = HostConfig::from_toml_str(&host_raw)?;
+    let proj_raw = fs::read_to_string(state_dir.join("projects.toml"))?;
+    let projects_cfg = ProjectsConfig::from_toml_str(&proj_raw)?;
+    let project = projects_cfg
+        .projects
+        .iter()
+        .find(|p| p.project_id == args.project)
+        .ok_or_else(|| {
+            ReleaseCliError::InvalidArgument(format!(
+                "project '{}' is not enrolled in projects.toml",
+                args.project
+            ))
+        })?;
+    let primary = project
+        .repos
+        .iter()
+        .find(|r| r.role == tsf_policy::config::RepoRole::Primary)
+        .ok_or_else(|| {
+            ReleaseCliError::PolicyRefused(format!(
+                "project '{}' has no primary repository",
+                args.project
+            ))
+        })?;
+
+    let ledger = Arc::new(Mutex::new(
+        RunsLedger::open(state_dir.join("runs-ledger.db"))
+            .map_err(|e| ReleaseCliError::Ledger(e.to_string()))?,
+    ));
+    let kc: Arc<dyn SecretStore> = Arc::new(FactoryKeychain::in_dir(state_dir));
+    let gh = Arc::new(
+        GitHubAppClient::new(host_cfg.github.apps.clone(), Arc::clone(&kc))
+            .map_err(|e| ReleaseCliError::Unsupported(format!("GitHubAppClient init: {e}")))?,
+    );
+    let linux_image = host_cfg
+        .runner_platforms
+        .iter()
+        .find(|p| p.adapter == tsf_policy::config::RunnerAdapterKind::Docker)
+        .and_then(|p| p.image.clone());
+    let exec = LiveLibraryReleaseExecutor::new(LiveLibraryReleaseConfig {
+        state_dir: state_dir.to_path_buf(),
+        ledger,
+        secret_store: kc,
+        signing_key_account: host_cfg.signing.ssh_signing_keychain_account.clone(),
+        committer_name: host_cfg.signing.committer_name.clone(),
+        committer_email: host_cfg.signing.committer_email.clone(),
+        github: gh,
+        step_runner: Arc::new(ScratchCheckoutReleaseRunner::new(linux_image)),
+    });
+
+    let notes = args
+        .notes
+        .clone()
+        .unwrap_or_else(|| format!("Automated release cut for `{}`.", args.project));
+    let outcome = exec
+        .execute(ExecuteLibraryReleaseInput {
+            project_id: project.project_id.clone(),
+            owner: primary.owner.clone(),
+            repo: primary.name.clone(),
+            proposal: ReleaseProposal {
+                action: ReleaseStewardAction::CutRelease,
+                bump: Some(bump),
+                prerelease_channel: args.prerelease.clone(),
+                rationale: args.rationale.clone(),
+                release_notes_md: Some(notes),
+            },
+            human_approved: args.approve,
+            dry_run: args.dry_run,
+            remote_url_override: None,
+            skip_mirror_sync: false,
+        })
+        .await
+        .map_err(ReleaseCliError::PolicyRefused)?;
+
+    if args.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&outcome)
+                .map_err(|e| ReleaseCliError::Serialize(e.to_string()))?
+        );
+    } else {
+        println!("{outcome:#?}");
+    }
+    Ok(())
+}
+
+fn run_ctl_release_history(
+    state_dir: &Path,
+    args: &ReleaseHistoryArgs,
+) -> Result<(), ReleaseCliError> {
+    let ledger = RunsLedger::open(state_dir.join("runs-ledger.db"))
+        .map_err(|e| ReleaseCliError::Ledger(e.to_string()))?;
+    let rows = ledger
+        .list_library_releases(&args.project, args.limit)
+        .map_err(|e| ReleaseCliError::Ledger(e.to_string()))?;
+    if args.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&rows)
+                .map_err(|e| ReleaseCliError::Serialize(e.to_string()))?
+        );
+    } else if rows.is_empty() {
+        println!("No library releases recorded for '{}'.", args.project);
+    } else {
+        for r in rows {
+            println!(
+                "{} {} status={} sha={} assets={} url={}",
+                r.tag_name,
+                r.repo,
+                r.status,
+                &r.target_sha[..r.target_sha.len().min(12)],
+                r.artifacts.len(),
+                r.release_url.as_deref().unwrap_or("-")
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Validate preconditions and start `ReleaseStagingWorkflow` on `ORCHESTRATOR_TASK_QUEUE`.

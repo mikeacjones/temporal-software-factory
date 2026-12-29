@@ -28,8 +28,8 @@ pub use repo::{
     AdversarialConfig, AdversarialProbeMode, CheckGroupConfig, CheckStepConfig, CheckTier,
     CiAutomationConfig, ClimbConfig, ClimbDirection, EvidenceConfig, GitConfig, GovernanceConfig,
     MergeMethod, PerfDirection, PerfGuardConfig, PerfGuardMode, PerfOptimizeConfig,
-    PreflightConfig, RepoConfig, RunnerCache, RunnerConfig, RunnerPool, ScheduleConfig,
-    ScheduleTask, SelfHealingConfig, SimulatorConfig, SimulatorDeviceConfig, TriageConfig,
-    UpstreamSourceConfig, UpstreamWatchConfig, UpstreamWatchSource, VersionBumpKind,
-    WatchBootstrapMode, repo_config_json_schema,
+    PreflightConfig, ReleaseArtifactSpec, ReleaseConfig, ReleaseStrategy, RepoConfig, RunnerCache,
+    RunnerConfig, RunnerPool, ScheduleConfig, ScheduleTask, SelfHealingConfig, SimulatorConfig,
+    SimulatorDeviceConfig, TriageConfig, UpstreamSourceConfig, UpstreamWatchConfig,
+    UpstreamWatchSource, VersionBumpKind, WatchBootstrapMode, repo_config_json_schema,
 };

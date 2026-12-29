@@ -171,6 +171,103 @@ impl SshCommitSigner {
 
         Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
     }
+
+    /// Construct the raw Ed25519 SSH-signed Git annotated tag object bytes (ADR-0026, Fix #67).
+    ///
+    /// Matches Git's canonical SSH-signed tag object format (`git tag -s` with `gpg.format = ssh`),
+    /// verifiable via `git verify-tag` and GitHub's Verified badge with zero keys written to disk.
+    pub fn build_signed_tag_payload(&self, meta: &TagMetadata) -> Result<Vec<u8>, SigningError> {
+        validate_tag_metadata(meta)?;
+
+        let mut unsigned = String::new();
+        let _ = writeln!(&mut unsigned, "object {}", meta.object_sha.trim());
+        let _ = writeln!(&mut unsigned, "type commit");
+        let _ = writeln!(&mut unsigned, "tag {}", meta.tag_name.trim());
+        let _ = writeln!(
+            &mut unsigned,
+            "tagger {} <{}> {} {}",
+            meta.tagger_name, meta.tagger_email, meta.timestamp_secs, meta.tz
+        );
+        unsigned.push('\n');
+        unsigned.push_str(&meta.message);
+        if !meta.message.ends_with('\n') {
+            unsigned.push('\n');
+        }
+
+        let sig_pem = self.sign_git_payload(unsigned.as_bytes())?;
+        let mut signed = String::with_capacity(unsigned.len() + sig_pem.len() + 8);
+        signed.push_str(&unsigned);
+        signed.push_str(&sig_pem);
+        if !signed.ends_with('\n') {
+            signed.push('\n');
+        }
+        Ok(signed.into_bytes())
+    }
+
+    /// Sign and write an annotated Git tag object into `repo_dir` via
+    /// `git hash-object -t tag -w --stdin`, returning the tag object SHA.
+    pub fn write_signed_tag(
+        &self,
+        repo_dir: &Path,
+        meta: &TagMetadata,
+    ) -> Result<String, SigningError> {
+        let payload = self.build_signed_tag_payload(meta)?;
+
+        let mut child = Command::new("git")
+            .arg("-C")
+            .arg(repo_dir)
+            .args(["hash-object", "-t", "tag", "-w", "--stdin"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(&payload)?;
+        }
+
+        let output = child.wait_with_output()?;
+        if !output.status.success() {
+            return Err(SigningError::GitHashObjectFailed {
+                code: output.status.code().unwrap_or(-1),
+                stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+            });
+        }
+
+        Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+    }
+}
+
+/// Git annotated tag metadata for deterministic in-memory Ed25519 SSH signing (ADR-0026).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TagMetadata {
+    pub object_sha: String,
+    pub tag_name: String,
+    pub tagger_name: String,
+    pub tagger_email: String,
+    pub timestamp_secs: i64,
+    pub tz: String,
+    pub message: String,
+}
+
+fn validate_tag_metadata(meta: &TagMetadata) -> Result<(), SigningError> {
+    if meta.object_sha.trim().is_empty() {
+        return Err(SigningError::InvalidMetadata(
+            "tag object_sha must not be empty".into(),
+        ));
+    }
+    if meta.tag_name.trim().is_empty() || meta.tag_name.contains('\n') || meta.tag_name.contains(' ')
+    {
+        return Err(SigningError::InvalidMetadata(
+            "tag_name must be non-empty and contain no whitespace/newlines".into(),
+        ));
+    }
+    if meta.tagger_name.contains('\n') || meta.tagger_email.contains('\n') {
+        return Err(SigningError::InvalidMetadata(
+            "tagger name/email must not contain newlines".into(),
+        ));
+    }
+    Ok(())
 }
 
 fn validate_commit_metadata(meta: &CommitMetadata) -> Result<(), SigningError> {

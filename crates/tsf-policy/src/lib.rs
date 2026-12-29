@@ -31,6 +31,7 @@ pub mod perf_guard;
 pub mod protection;
 pub mod public_release;
 pub mod readiness;
+pub mod release_pipeline;
 pub mod release_staging;
 pub mod review;
 pub mod rework;
