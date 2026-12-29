@@ -217,7 +217,8 @@ pub(crate) async fn run_rework_task(
                     .structural_drift
                     .as_ref()
                     .is_some_and(|d| d.drift_warning)));
-    if should_run_design_step_back && ctx.patched(super::ADR_0029_DESIGN_STEP_BACK_PATCH) {
+    let step_back_patch_id = format!("{}-e{epoch_id}", super::ADR_0029_DESIGN_STEP_BACK_PATCH);
+    if should_run_design_step_back && ctx.patched(&step_back_patch_id) {
         let (automated_review_clean, live_adv_key, contract_sha256, issue_body_sha256) =
             ctx.state(|s| {
                 let rev_key = super::scoped_review_idempotency_key_with_host(
