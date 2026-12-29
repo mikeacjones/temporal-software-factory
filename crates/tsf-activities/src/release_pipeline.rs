@@ -240,6 +240,19 @@ pub trait LibraryReleaseGitHubSurface: Send + Sync {
         content_type: &'a str,
         bytes: Vec<u8>,
     ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>>;
+
+    /// Open (or reuse an existing open) deduplicated `tsf:self-heal` + `tsf:ready` repair
+    /// ticket when a pre-tag consumer smoke test or release artifact build fails (Fix #71).
+    fn ensure_release_blocker_repair_issue<'a>(
+        &'a self,
+        _owner: &'a str,
+        _repo: &'a str,
+        _dedup_marker: &'a str,
+        _title: &'a str,
+        _body: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<u64>, String>> + Send + 'a>> {
+        Box::pin(async { Ok(None) })
+    }
 }
 
 impl LibraryReleaseGitHubSurface for GitHubAppClient {
@@ -332,6 +345,42 @@ impl LibraryReleaseGitHubSurface for GitHubAppClient {
             .await
             .map(|_| ())
             .map_err(|e| format!("upload_github_release_asset('{asset_name}') failed: {e}"))
+        })
+    }
+
+    fn ensure_release_blocker_repair_issue<'a>(
+        &'a self,
+        owner: &'a str,
+        repo: &'a str,
+        dedup_marker: &'a str,
+        title: &'a str,
+        body: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<u64>, String>> + Send + 'a>> {
+        Box::pin(async move {
+            let open_issues = self
+                .list_repo_issues_detailed(owner, repo)
+                .await
+                .map_err(|e| format!("list_repo_issues_detailed failed: {e}"))?;
+            if let Some(existing) = open_issues.iter().find(|i| {
+                i.state.eq_ignore_ascii_case("open")
+                    && (i.body.contains(dedup_marker)
+                        || (i.labels.iter().any(|l| {
+                            l.eq_ignore_ascii_case(tsf_policy::self_healing::SELF_HEAL_LABEL)
+                        }) && i.title.eq_ignore_ascii_case(title)))
+            }) {
+                return Ok(Some(existing.number));
+            }
+            let labels = vec![
+                "tsf:ready".to_string(),
+                tsf_policy::self_healing::SELF_HEAL_LABEL.to_string(),
+            ];
+            let created =
+                tsf_adapters::github::HumanSurface::create_sub_issue_ticket(
+                    self, owner, repo, title, body, &labels,
+                )
+                .await
+                .map_err(|e| format!("create_sub_issue_ticket failed: {e}"))?;
+            Ok(Some(created.number))
         })
     }
 }
@@ -647,6 +696,47 @@ impl LiveLibraryReleaseExecutor {
                 .run_release_command(&mirror_path, &head_sha, smoke_cmd, &base_env, None, None)
                 .await?;
             if res.exit_code != 0 {
+                let repair_issue = if repo_cfg.self_healing.enabled
+                    && repo_cfg.self_healing.auto_open_repair_ticket
+                {
+                    let marker = format!("<!-- tsf-release-blocker: pre-smoke cmd={smoke_cmd} -->");
+                    let title = format!("fix(release): pre-tag consumer smoke failed ({smoke_cmd})");
+                    let tail_excerpt = tail_utf8_bytes(&res.combined_output, 4096);
+                    let body = format!(
+                        "{marker}\n\n\
+                         Autonomous `ReleaseSteward` attempted to cut `{tag_name}` at `{}` (`{}`) \
+                         and safely aborted before pushing any tag because the clean-room pre-tag \
+                         consumer smoke command `{smoke_cmd}` exited with status `{}`.\n\n\
+                         ## Failing Output (Tail)\n\n```text\n{tail_excerpt}\n```\n\n\
+                         ## Acceptance Criteria\n\
+                         - Fix the root cause so `{smoke_cmd}` passes cleanly in a clean-room external consumer project.\n\
+                         - Add or update regression tests covering this external consumer failure mode.\n\
+                         - Keep all existing checks (`tsf/check`) green.\n",
+                        &head_sha[..head_sha.len().min(12)],
+                        repo_cfg.git.base_branch,
+                        res.exit_code,
+                    );
+                    self.cfg
+                        .github
+                        .ensure_release_blocker_repair_issue(
+                            &input.owner,
+                            &input.repo,
+                            &marker,
+                            &title,
+                            &body,
+                        )
+                        .await
+                        .ok()
+                        .flatten()
+                } else {
+                    None
+                };
+                let rationale = match repair_issue {
+                    Some(num) => {
+                        format!("pre-tag smoke failed ({smoke_cmd}); repair ticket #{num}")
+                    }
+                    None => format!("pre-tag smoke failed ({smoke_cmd})"),
+                };
                 let row = LibraryReleaseRow {
                     release_id,
                     project_id: input.project_id,
@@ -657,7 +747,7 @@ impl LiveLibraryReleaseExecutor {
                     status: "pre_smoke_failed".into(),
                     release_url: None,
                     artifacts: Vec::new(),
-                    rationale: format!("pre-tag smoke failed ({smoke_cmd})"),
+                    rationale,
                     created_at_ms: now_ms,
                     updated_at_ms: current_unix_ms(),
                 };
@@ -694,6 +784,72 @@ impl LiveLibraryReleaseExecutor {
                 )
                 .await?;
             if res.exit_code != 0 {
+                let repair_issue = if repo_cfg.self_healing.enabled
+                    && repo_cfg.self_healing.auto_open_repair_ticket
+                {
+                    let marker = format!(
+                        "<!-- tsf-release-blocker: artifact name={} -->",
+                        spec.name
+                    );
+                    let title = format!("fix(release): artifact build failed ({})", spec.name);
+                    let tail_excerpt = tail_utf8_bytes(&res.combined_output, 4096);
+                    let body = format!(
+                        "{marker}\n\n\
+                         Autonomous `ReleaseSteward` attempted to cut `{tag_name}` at `{}` (`{}`) \
+                         and safely aborted before pushing any tag because release artifact `{}` \
+                         (`{}`) exited with status `{}`.\n\n\
+                         ## Failing Output (Tail)\n\n```text\n{tail_excerpt}\n```\n\n\
+                         ## Acceptance Criteria\n\
+                         - Fix the root cause so `{}` succeeds and writes `{}` cleanly.\n\
+                         - Keep all existing checks (`tsf/check`) green.\n",
+                        &head_sha[..head_sha.len().min(12)],
+                        repo_cfg.git.base_branch,
+                        spec.name,
+                        spec.build_cmd,
+                        res.exit_code,
+                        spec.build_cmd,
+                        spec.output_path,
+                    );
+                    self.cfg
+                        .github
+                        .ensure_release_blocker_repair_issue(
+                            &input.owner,
+                            &input.repo,
+                            &marker,
+                            &title,
+                            &body,
+                        )
+                        .await
+                        .ok()
+                        .flatten()
+                } else {
+                    None
+                };
+                let rationale = match repair_issue {
+                    Some(num) => {
+                        format!(
+                            "artifact '{}' build failed; repair ticket #{num}",
+                            spec.name
+                        )
+                    }
+                    None => format!("artifact '{}' build failed", spec.name),
+                };
+                let row = LibraryReleaseRow {
+                    release_id,
+                    project_id: input.project_id,
+                    repo: repo_slug,
+                    tag_name: tag_name.clone(),
+                    version: version_str,
+                    target_sha: head_sha,
+                    status: "artifact_build_failed".into(),
+                    release_url: None,
+                    artifacts: Vec::new(),
+                    rationale,
+                    created_at_ms: now_ms,
+                    updated_at_ms: current_unix_ms(),
+                };
+                let guard = self.cfg.ledger.lock().expect("poisoned RunsLedger mutex");
+                let _ = guard.upsert_library_release(&row);
                 return Ok(ExecuteLibraryReleaseOutcome::ArtifactBuildFailed {
                     tag_name,
                     artifact_name: spec.name.clone(),
@@ -1303,4 +1459,16 @@ impl ReleaseStewardExecutor for LiveLibraryReleaseExecutor {
             })
         })
     }
+}
+
+fn tail_utf8_bytes(raw: &str, max_bytes: usize) -> &str {
+    let trimmed = raw.trim();
+    if trimmed.len() <= max_bytes {
+        return trimmed;
+    }
+    let mut start = trimmed.len().saturating_sub(max_bytes);
+    while start < trimmed.len() && !trimmed.is_char_boundary(start) {
+        start += 1;
+    }
+    &trimmed[start..]
 }

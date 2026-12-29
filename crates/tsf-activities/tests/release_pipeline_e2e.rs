@@ -41,6 +41,7 @@ struct MockReleaseGitHubState {
     open_self_heal_issues: usize,
     created_releases: Vec<CreateGitHubReleaseRequest>,
     uploaded_assets: Vec<(String, String, Vec<u8>)>,
+    repair_issues: Vec<(String, String, String)>,
 }
 
 struct MockReleaseGitHub {
@@ -109,6 +110,27 @@ impl LibraryReleaseGitHubSurface for MockReleaseGitHub {
             bytes,
         ));
         Box::pin(async { Ok(()) })
+    }
+
+    fn ensure_release_blocker_repair_issue<'a>(
+        &'a self,
+        _owner: &'a str,
+        _repo: &'a str,
+        dedup_marker: &'a str,
+        title: &'a str,
+        body: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<u64>, String>> + Send + 'a>> {
+        let mut g = self.state.lock().unwrap();
+        if let Some(idx) = g.repair_issues.iter().position(|(m, _, _)| m == dedup_marker) {
+            return Box::pin(async move { Ok(Some((100 + idx) as u64)) });
+        }
+        let num = (100 + g.repair_issues.len()) as u64;
+        g.repair_issues.push((
+            dedup_marker.to_string(),
+            title.to_string(),
+            body.to_string(),
+        ));
+        Box::pin(async move { Ok(Some(num)) })
     }
 }
 
@@ -360,4 +382,168 @@ content_type = "application/gzip"
         .unwrap();
     // 0 commits since v0.1.0 -> Blocked first (monotonic commit floor!).
     assert!(matches!(major_outcome, ExecuteLibraryReleaseOutcome::Blocked { .. }));
+}
+
+#[tokio::test]
+async fn pre_smoke_failure_aborts_before_tagging_and_opens_deduplicated_self_heal_issue() {
+    let tmp = TempDir::new().unwrap();
+    let state_dir = tmp.path().join("state");
+    fs::create_dir_all(&state_dir).unwrap();
+
+    let remote_bare = tmp.path().join("remote.git");
+    let work = tmp.path().join("work");
+    run_git(
+        tmp.path(),
+        &["init", "--bare", "--initial-branch=main", remote_bare.to_str().unwrap()],
+    );
+    run_git(
+        tmp.path(),
+        &["clone", remote_bare.to_str().unwrap(), work.to_str().unwrap()],
+    );
+    run_git(&work, &["config", "user.name", "Michael Jones"]);
+    run_git(
+        &work,
+        &["config", "user.email", "25686778+mikeacjones@users.noreply.github.com"],
+    );
+
+    let tsf_toml = r#"
+version = 1
+
+[runner]
+pool = "linux-standard"
+timeout_minutes = 15
+
+[git]
+base_branch = "main"
+branch_prefix = ""
+
+[self_healing]
+enabled = true
+auto_open_repair_ticket = true
+
+[release]
+enabled = true
+pre_tag_smoke_commands = ["echo 'capability refused' >&2; exit 1"]
+
+[[checks]]
+name = "unit"
+tier = "hermetic"
+cmd = "true"
+"#;
+    fs::write(work.join(".tsf.toml"), tsf_toml).unwrap();
+    run_git(&work, &["add", "."]);
+    run_git(&work, &["commit", "-m", "feat: seed failing smoke repo"]);
+    run_git(&work, &["push", "origin", "main"]);
+    let head_sha = run_git(&work, &["rev-parse", "HEAD"]);
+
+    let mirror_path = tsf_adapters::git_mirror::BareMirrorStore::in_state_dir(&state_dir)
+        .repo_mirror_path("mikeacjones", "demo-smoke")
+        .unwrap();
+    fs::create_dir_all(mirror_path.parent().unwrap()).unwrap();
+    run_git(
+        tmp.path(),
+        &[
+            "clone",
+            "--bare",
+            remote_bare.to_str().unwrap(),
+            mirror_path.to_str().unwrap(),
+        ],
+    );
+
+    let ledger = Arc::new(Mutex::new(
+        RunsLedger::open(state_dir.join("runs-ledger.db")).unwrap(),
+    ));
+    ledger
+        .lock()
+        .unwrap()
+        .upsert_run(
+            &RunRecord {
+                run_ulid: "01JCHECK000000000000000002".into(),
+                workitem_id: "sched/demo-smoke/post-merge".into(),
+                project_id: "demo-smoke".into(),
+                repo: "mikeacjones/demo-smoke".into(),
+                task: "check-base".into(),
+                tier: "standard".into(),
+                runner_pool: "linux-standard".into(),
+                harness: None,
+                model: None,
+                effort: None,
+                epoch_id: 1,
+                base_sha: Some(head_sha.clone()),
+                head_sha: Some(head_sha.clone()),
+                failure_bucket: None,
+                fault_code: None,
+                failure_sig_hash: None,
+                duration_ms: Some(100),
+                turns: None,
+                input_tokens: None,
+                output_tokens: None,
+                cache_read_tokens: None,
+                thinking_tokens: None,
+                landed_at_ms: None,
+                archive_pruned_stage: 0,
+                started_at_ms: current_unix_ms(),
+                finished_at_ms: Some(current_unix_ms()),
+            },
+            None,
+        )
+        .unwrap();
+
+    let gh_state = Arc::new(Mutex::new(MockReleaseGitHubState {
+        external_ci_green: true,
+        open_self_heal_issues: 0,
+        created_releases: Vec::new(),
+        uploaded_assets: Vec::new(),
+        repair_issues: Vec::new(),
+    }));
+    let exec = LiveLibraryReleaseExecutor::new(LiveLibraryReleaseConfig {
+        state_dir: state_dir.clone(),
+        ledger: Arc::clone(&ledger),
+        secret_store: Arc::new(InMemorySecretStore::default()),
+        signing_key_account: "unused".into(),
+        committer_name: "Michael Jones".into(),
+        committer_email: "25686778+mikeacjones@users.noreply.github.com".into(),
+        github: Arc::new(MockReleaseGitHub {
+            state: Arc::clone(&gh_state),
+        }),
+        step_runner: Arc::new(ScratchCheckoutReleaseRunner::new(None)),
+    });
+
+    let outcome = exec
+        .execute(ExecuteLibraryReleaseInput {
+            project_id: "demo-smoke".into(),
+            owner: "mikeacjones".into(),
+            repo: "demo-smoke".into(),
+            proposal: ReleaseProposal {
+                action: ReleaseStewardAction::CutRelease,
+                bump: Some(ReleaseBumpKind::Minor),
+                prerelease_channel: None,
+                rationale: "Initial release".into(),
+                release_notes_md: Some("Initial release".into()),
+            },
+            human_approved: false,
+            dry_run: false,
+            remote_url_override: Some(remote_bare.to_string_lossy().into_owned()),
+            skip_mirror_sync: true,
+        })
+        .await
+        .unwrap();
+
+    assert!(
+        matches!(
+            outcome,
+            ExecuteLibraryReleaseOutcome::PreSmokeFailed { exit_code: 1, .. }
+        ),
+        "expected PreSmokeFailed, got {outcome:?}"
+    );
+    let g = gh_state.lock().unwrap();
+    assert!(g.created_releases.is_empty(), "must never publish release on smoke failure");
+    assert_eq!(g.repair_issues.len(), 1, "must open 1 self-heal repair ticket");
+    assert!(g.repair_issues[0].2.contains("capability refused"));
+    drop(g);
+
+    let rows = ledger.lock().unwrap().list_library_releases("demo-smoke", 10).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].status, "pre_smoke_failed");
+    assert!(rows[0].rationale.contains("repair ticket #100"));
 }
