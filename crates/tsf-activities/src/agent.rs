@@ -3881,7 +3881,7 @@ async fn stage_agy_workspace_config_fail_closed(
 
 /// Resolve the effective per-run agent timeout in minutes (`#88`):
 /// explicit `input.timeout_minutes` override -> base-anchored `.tsf.toml` `[runner].timeout_minutes`
-/// -> `DEFAULT_AGENT_TIMEOUT_MINUTES` (25m), clamped to the host `1..=40` minute ceiling.
+/// -> `DEFAULT_AGENT_TIMEOUT_MINUTES` (25m), clamped to the host `1..=HOST_MAX_TIMEOUT_MINUTES` ceiling.
 fn resolve_agent_timeout_minutes(
     input_override: Option<u32>,
     base_repo_cfg: Option<&RepoConfig>,
@@ -3889,7 +3889,7 @@ fn resolve_agent_timeout_minutes(
     input_override
         .or_else(|| base_repo_cfg.map(|cfg| cfg.runner.timeout_minutes))
         .unwrap_or(DEFAULT_AGENT_TIMEOUT_MINUTES)
-        .clamp(1, 40)
+        .clamp(1, tsf_policy::config::HOST_MAX_TIMEOUT_MINUTES)
 }
 
 #[cfg(test)]
@@ -3919,7 +3919,11 @@ cmd = "true"
         assert_eq!(resolve_agent_timeout_minutes(None, None), 25);
         assert_eq!(resolve_agent_timeout_minutes(None, Some(&cfg)), 35);
         assert_eq!(resolve_agent_timeout_minutes(Some(15), Some(&cfg)), 15);
-        assert_eq!(resolve_agent_timeout_minutes(Some(99), Some(&cfg)), 40);
+        assert_eq!(resolve_agent_timeout_minutes(Some(55), Some(&cfg)), 55);
+        assert_eq!(
+            resolve_agent_timeout_minutes(Some(99), Some(&cfg)),
+            tsf_policy::config::HOST_MAX_TIMEOUT_MINUTES
+        );
         assert_eq!(resolve_agent_timeout_minutes(Some(0), Some(&cfg)), 1);
     }
 

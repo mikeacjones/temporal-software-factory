@@ -69,8 +69,9 @@ use tsf_workflows::{
 /// Default `factory` namespace workflow history retention (`30d`, ADR-0002).
 pub const FACTORY_NAMESPACE_RETENTION: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 
-/// Default Stage-A runner graceful shutdown window (`40m`, ADR-0008).
-pub const DEFAULT_RUNNER_GRACEFUL_SHUTDOWN: Duration = Duration::from_secs(40 * 60);
+/// Default Stage-A runner graceful shutdown window (`HOST_MAX_TIMEOUT_MINUTES`, ADR-0008).
+pub const DEFAULT_RUNNER_GRACEFUL_SHUTDOWN: Duration =
+    Duration::from_secs(tsf_policy::config::HOST_MAX_TIMEOUT_MINUTES as u64 * 60);
 
 /// Default Stage-B orchestrator graceful shutdown window (`2m`, ADR-0008).
 pub const DEFAULT_ORCHESTRATOR_GRACEFUL_SHUTDOWN: Duration = Duration::from_secs(2 * 60);
