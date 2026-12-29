@@ -98,9 +98,9 @@ fn projects_config_rejects_unknown_fields() {
 #[test]
 fn projects_config_rejects_timeout_exceeding_host_ceiling() {
     let too_long =
-        VALID_PROJECTS_TOML.replace("max_timeout_minutes = 35", "max_timeout_minutes = 41");
+        VALID_PROJECTS_TOML.replace("max_timeout_minutes = 35", "max_timeout_minutes = 61");
     let err =
-        ProjectsConfig::from_toml_str(&too_long).expect_err("max_timeout_minutes > 40 must fail");
+        ProjectsConfig::from_toml_str(&too_long).expect_err("max_timeout_minutes > 60 must fail");
     assert!(matches!(err, ConfigError::Validation(_)));
 }
 

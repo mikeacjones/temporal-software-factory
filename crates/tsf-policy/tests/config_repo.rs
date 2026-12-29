@@ -127,8 +127,8 @@ branch_prefix = "tsf/"
 
 #[test]
 fn repo_config_rejects_timeout_exceeding_host_or_project_ceiling() {
-    let above_host = FULL_REPO_TOML.replace("timeout_minutes = 25", "timeout_minutes = 45");
-    let err = RepoConfig::from_toml_str(&above_host).expect_err("timeout_minutes > 40 must fail");
+    let above_host = FULL_REPO_TOML.replace("timeout_minutes = 25", "timeout_minutes = 65");
+    let err = RepoConfig::from_toml_str(&above_host).expect_err("timeout_minutes > 60 must fail");
     assert!(matches!(err, ConfigError::Validation(_)));
 
     let repo_cfg = RepoConfig::from_toml_str(FULL_REPO_TOML).expect("valid standalone");

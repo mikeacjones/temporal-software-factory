@@ -9,9 +9,10 @@ use crate::execution_plan::{
 use crate::identity::{DEFAULT_GIT_HOST_ID, DEFAULT_TICKET_TRACKER_ID, GitHostId, TicketTrackerId};
 use crate::skills::LspPluginsConfig;
 
-/// Host-wide hard ceiling for any single Run timeout (minutes), bounded by the
-/// 40-minute phased drain window and 1-hour `agy` OAuth TTL (ADR-0008, ADR-0011).
-pub const HOST_MAX_TIMEOUT_MINUTES: u32 = 40;
+/// Host-wide hard ceiling for any single Run timeout (minutes) (ADR-0008, ADR-0011, Fix #74).
+/// Paired with Fix #73's `+180s` `StartToClose` headroom so 60-minute runs finish graceful
+/// deadline archival cleanly before Temporal fires `StartToClose`.
+pub const HOST_MAX_TIMEOUT_MINUTES: u32 = 60;
 
 /// Apple Virtualization.framework hard ceiling on concurrent macOS VMs (ADR-0005).
 pub const MAX_MACOS_SLOTS: u32 = 2;
