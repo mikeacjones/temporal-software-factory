@@ -940,6 +940,7 @@ pub enum ScheduleTask {
     Ratchet,
     Retro,
     UpstreamWatch,
+    ReleaseSteward,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -951,6 +952,7 @@ pub struct ScheduleConfig {
     pub task: ScheduleTask,
     #[serde(default)]
     pub climb: String,
+    #[serde(default)]
     pub prompt_file: String,
     pub pool: RunnerPool,
     #[serde(default)]
@@ -1312,10 +1314,11 @@ impl RepoConfig {
             if sched.name.trim().is_empty()
                 || sched.cron.trim().is_empty()
                 || sched.timezone.trim().is_empty()
-                || sched.prompt_file.trim().is_empty()
+                || (sched.task != ScheduleTask::ReleaseSteward
+                    && sched.prompt_file.trim().is_empty())
             {
                 return Err(ConfigError::validation(
-                    "each [[schedules]] entry requires non-empty name, cron, timezone, and prompt_file",
+                    "each [[schedules]] entry requires non-empty name, cron, timezone, and prompt_file (optional for release_steward)",
                 ));
             }
             if !schedule_names.insert(sched.name.as_str()) {

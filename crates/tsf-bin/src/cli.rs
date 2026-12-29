@@ -1158,6 +1158,33 @@ async fn run_worker_daemon(args: WorkerArgs) -> Result<(), CliError> {
                             git_remote_base_url: None,
                             public_release: public_release_exec,
                         }),
+                    ))
+                    .with_release_steward_executor(Arc::new(
+                        tsf_activities::release_pipeline::LiveLibraryReleaseExecutor::new(
+                            tsf_activities::release_pipeline::LiveLibraryReleaseConfig {
+                                state_dir: state_dir.clone(),
+                                ledger: Arc::clone(&ledger),
+                                secret_store: Arc::new(FactoryKeychain::in_dir(&state_dir)),
+                                signing_key_account: hc.signing.ssh_signing_keychain_account.clone(),
+                                committer_name: hc.signing.committer_name.clone(),
+                                committer_email: hc.signing.committer_email.clone(),
+                                github: Arc::clone(&gh)
+                                    as Arc<
+                                        dyn tsf_activities::release_pipeline::LibraryReleaseGitHubSurface,
+                                    >,
+                                step_runner: Arc::new(
+                                    tsf_activities::release_pipeline::ScratchCheckoutReleaseRunner::new(
+                                        hc.runner_platforms
+                                            .iter()
+                                            .find(|p| {
+                                                p.adapter
+                                                    == tsf_policy::config::RunnerAdapterKind::Docker
+                                            })
+                                            .and_then(|p| p.image.clone()),
+                                    ),
+                                ),
+                            },
+                        ),
                     ));
                 orch_impl = orch_impl.with_scout_retro_executor(Arc::new(
                     tsf_activities::scout_retro::LiveScoutRetroExecutor::new(

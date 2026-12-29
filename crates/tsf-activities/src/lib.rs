@@ -698,6 +698,7 @@ pub struct OrchestratorActivitiesImpl {
     human_blocker_verifier: Option<Arc<dyn HumanBlockerVerifier>>,
     wayfinder_executor: Option<Arc<dyn WayfinderExecutor>>,
     scout_retro_executor: Option<Arc<dyn ScoutRetroExecutor>>,
+    release_steward_executor: Option<Arc<dyn crate::release_pipeline::ReleaseStewardExecutor>>,
     adversarial_stage2_context_fetcher: Option<Arc<dyn AdversarialStage2ContextFetcher>>,
     autonomous_merge_executor: Option<Arc<dyn AutonomousMergeExecutor>>,
     climb_executor: Option<Arc<dyn ClimbExecutor>>,
@@ -825,6 +826,14 @@ impl OrchestratorActivitiesImpl {
 
     pub fn with_scout_retro_executor(mut self, executor: Arc<dyn ScoutRetroExecutor>) -> Self {
         self.scout_retro_executor = Some(executor);
+        self
+    }
+
+    pub fn with_release_steward_executor(
+        mut self,
+        executor: Arc<dyn crate::release_pipeline::ReleaseStewardExecutor>,
+    ) -> Self {
+        self.release_steward_executor = Some(executor);
         self
     }
 
@@ -1461,6 +1470,35 @@ impl OrchestratorActivitiesImpl {
         }
         Err(ActivityError::Application(Box::new(
             ApplicationFailure::non_retryable("ScoutRetroExecutor not configured on this worker"),
+        )))
+    }
+
+    // --- ADR-0026 (Fix #68): Scheduled ReleaseSteward ---
+    #[activity(definition = tsf_workflows::activities::FetchReleaseStewardContext)]
+    pub async fn fetch_release_steward_context(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: tsf_workflows::activities::FetchReleaseStewardContextInput,
+    ) -> Result<tsf_workflows::activities::FetchReleaseStewardContextOutput, ActivityError> {
+        if let Some(exec) = &self.release_steward_executor {
+            return exec.fetch_release_steward_context(input).await;
+        }
+        Err(ActivityError::Application(Box::new(
+            ApplicationFailure::non_retryable("ReleaseStewardExecutor not configured on this worker"),
+        )))
+    }
+
+    #[activity(definition = tsf_workflows::activities::PublishReleaseStewardEffects)]
+    pub async fn publish_release_steward_effects(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: tsf_workflows::activities::PublishReleaseStewardEffectsInput,
+    ) -> Result<tsf_workflows::activities::PublishReleaseStewardEffectsOutput, ActivityError> {
+        if let Some(exec) = &self.release_steward_executor {
+            return exec.publish_release_steward_effects(input).await;
+        }
+        Err(ActivityError::Application(Box::new(
+            ApplicationFailure::non_retryable("ReleaseStewardExecutor not configured on this worker"),
         )))
     }
 

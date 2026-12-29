@@ -881,3 +881,426 @@ fn resolve_branch_head_sha(mirror_path: &Path, base_branch: &str) -> Result<Stri
         mirror_path.display()
     ))
 }
+
+/// Activity executor seam for scheduled `ReleaseSteward` ticks (`ADR-0026`, Fix #68).
+pub trait ReleaseStewardExecutor: Send + Sync {
+    fn fetch_release_steward_context<'a>(
+        &'a self,
+        input: tsf_workflows::activities::FetchReleaseStewardContextInput,
+    ) -> Pin<
+        Box<
+            dyn Future<
+                    Output = Result<
+                        tsf_workflows::activities::FetchReleaseStewardContextOutput,
+                        temporalio_sdk::activities::ActivityError,
+                    >,
+                > + Send
+                + 'a,
+        >,
+    >;
+
+    fn publish_release_steward_effects<'a>(
+        &'a self,
+        input: tsf_workflows::activities::PublishReleaseStewardEffectsInput,
+    ) -> Pin<
+        Box<
+            dyn Future<
+                    Output = Result<
+                        tsf_workflows::activities::PublishReleaseStewardEffectsOutput,
+                        temporalio_sdk::activities::ActivityError,
+                    >,
+                > + Send
+                + 'a,
+        >,
+    >;
+}
+
+impl ReleaseStewardExecutor for LiveLibraryReleaseExecutor {
+    fn fetch_release_steward_context<'a>(
+        &'a self,
+        input: tsf_workflows::activities::FetchReleaseStewardContextInput,
+    ) -> Pin<
+        Box<
+            dyn Future<
+                    Output = Result<
+                        tsf_workflows::activities::FetchReleaseStewardContextOutput,
+                        temporalio_sdk::activities::ActivityError,
+                    >,
+                > + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(async move {
+            use temporalio_sdk::activities::ActivityError;
+            use temporalio_sdk::error::ApplicationFailure;
+            use tsf_workflows::activities::FetchReleaseStewardContextOutput;
+
+            let skip = |reason: String| FetchReleaseStewardContextOutput {
+                skip_reason: Some(reason),
+                base_sha: String::new(),
+                system_prompt: String::new(),
+                prompt_packet_md: String::new(),
+                pool: input.pool,
+                timeout_minutes: 15,
+                max_project_workitems: 1,
+            };
+
+            let projects_path = self.cfg.state_dir.join("projects.toml");
+            let projects_raw = std::fs::read_to_string(&projects_path).map_err(|e| {
+                ActivityError::Application(Box::new(ApplicationFailure::non_retryable(format!(
+                    "failed reading projects.toml: {e}"
+                ))))
+            })?;
+            let projects_cfg = tsf_policy::config::ProjectsConfig::from_toml_str(&projects_raw)
+                .map_err(|e| {
+                    ActivityError::Application(Box::new(ApplicationFailure::non_retryable(
+                        format!("invalid projects.toml: {e}"),
+                    )))
+                })?;
+            let Some(project) = projects_cfg
+                .projects
+                .iter()
+                .find(|p| p.project_id == input.project_id)
+            else {
+                return Ok(skip(format!(
+                    "project '{}' not enrolled in projects.toml",
+                    input.project_id
+                )));
+            };
+            if !project.enabled && !input.manual_trigger {
+                return Ok(skip(format!("project '{}' is paused", input.project_id)));
+            }
+            if !project.schedules_enabled && !input.manual_trigger {
+                return Ok(skip(format!(
+                    "project '{}' has schedules_enabled = false",
+                    input.project_id
+                )));
+            }
+
+            let mirrors = BareMirrorStore::in_state_dir(&self.cfg.state_dir);
+            let remote_url = format!("https://github.com/{}/{}.git", input.owner, input.repo);
+            let auth = self
+                .cfg
+                .github
+                .mint_tag_push_token(&input.owner, &input.repo)
+                .await
+                .map_err(|e| {
+                    ActivityError::Application(Box::new(ApplicationFailure::builder(e).build()))
+                })?;
+            if let Err(err) = mirrors.sync_repo(&MirrorSyncRequest {
+                owner: input.owner.clone(),
+                repo: input.repo.clone(),
+                remote_url,
+                auth,
+                extra_refspecs: vec!["refs/tags/*:refs/tags/*".into()],
+                target_rev: None,
+            }) {
+                return Err(ActivityError::Application(Box::new(
+                    ApplicationFailure::builder(format!("mirror sync failed: {err}")).build(),
+                )));
+            }
+
+            let Some(repo_cfg) = mirrors
+                .read_blob(&input.owner, &input.repo, "HEAD", ".tsf.toml")
+                .ok()
+                .flatten()
+                .and_then(|b| String::from_utf8(b).ok())
+                .and_then(|raw| RepoConfig::from_toml_str(&raw).ok())
+            else {
+                return Ok(skip(format!(
+                    "no tsf.toml configured for '{}/{}'",
+                    input.owner, input.repo
+                )));
+            };
+            if !repo_cfg.release.enabled {
+                return Ok(skip("[release].enabled is false".into()));
+            }
+
+            let mirror_path = mirrors
+                .repo_mirror_path(&input.owner, &input.repo)
+                .map_err(|e| {
+                    ActivityError::Application(Box::new(ApplicationFailure::non_retryable(
+                        e.to_string(),
+                    )))
+                })?;
+            let head_sha = resolve_branch_head_sha(&mirror_path, &repo_cfg.git.base_branch)
+                .map_err(|e| {
+                    ActivityError::Application(Box::new(ApplicationFailure::non_retryable(e)))
+                })?;
+
+            let semver_tags =
+                list_semver_tags_in_mirror(&mirror_path, repo_cfg.release.effective_tag_prefix())
+                    .unwrap_or_default();
+            let latest_tag = semver_tags.last().map(|(_, t)| t.clone());
+            let commits_since = count_commits_since_tag_in_mirror(
+                &mirror_path,
+                latest_tag.as_deref(),
+                &head_sha,
+            )
+            .unwrap_or(0);
+            let min_commits = repo_cfg.release.min_commits_since_last_tag as usize;
+            if commits_since < min_commits {
+                return Ok(skip(format!(
+                    "only {commits_since} commit(s) since latest tag {:?} (minimum {min_commits}); skipping LLM evaluation",
+                    latest_tag
+                )));
+            }
+
+            // Active quarantine short-circuit (zero tokens burned while project is quarantined).
+            {
+                let guard = self.cfg.ledger.lock().expect("poisoned RunsLedger mutex");
+                if let Ok(Some(q)) = guard.active_project_quarantine(&input.project_id, input.now_ms)
+                {
+                    return Ok(skip(format!(
+                        "project '{}' is currently quarantined ('{}'); deferring release evaluation",
+                        input.project_id, q.cluster_key
+                    )));
+                }
+            }
+
+            let log_range = match latest_tag.as_deref() {
+                Some(t) => format!("{t}..{head_sha}"),
+                None => head_sha.clone(),
+            };
+            let git_log = Command::new("git")
+                .arg("--git-dir")
+                .arg(&mirror_path)
+                .args(["log", "--oneline", "-n", "60", &log_range])
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                .unwrap_or_default();
+
+            let custom_prompt = if !input.prompt_file.trim().is_empty() {
+                mirrors
+                    .read_blob(&input.owner, &input.repo, &head_sha, input.prompt_file.trim())
+                    .ok()
+                    .flatten()
+                    .and_then(|b| String::from_utf8(b).ok())
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
+
+            let system_prompt = "You are the autonomous read-only ReleaseSteward for this repository (ADR-0026).\n\
+                Inspect the repository state, PARITY.md / CHANGELOG.md / manifests, and the commits since the latest release tag.\n\
+                Decide whether the current default branch HEAD warrants cutting a new SemVer release right now:\n\
+                - Submit `action = \"no_release_needed\"` if changes are incomplete, mid-epic, or purely internal chores.\n\
+                - Submit `action = \"cut_release\"` with `bump` (`patch`, `minor`, `major`, or `prerelease`), optional `prerelease_channel` (e.g. `alpha` or `rc`), `rationale`, and concise `release_notes_md` when a cohesive user-facing milestone or fix is ready.\n\
+                Never edit files or run `git tag` — the deterministic host `[release]` pipeline validates all gates, builds prebuilt artifacts, signs the tag, and publishes the GitHub Release."
+                .to_string();
+
+            let artifact_names: Vec<&str> = repo_cfg
+                .release
+                .artifacts
+                .iter()
+                .map(|a| a.name.as_str())
+                .collect();
+            let prompt_packet_md = format!(
+                "# ReleaseSteward Evaluation: `{}/{}`\n\n\
+                 - **Base branch**: `{}` @ `{}`\n\
+                 - **Latest SemVer tag**: `{}`\n\
+                 - **Commits since latest tag**: `{commits_since}`\n\
+                 - **Autonomous channels**: patch={}, minor={}, prerelease={}, major_requires_human={}\n\
+                 - **Configured release artifacts**: `{}`\n\n\
+                 ## Commits Since Latest Tag (up to 60)\n```\n{git_log}\n```\n\n\
+                 {custom_prompt}\n",
+                input.owner,
+                input.repo,
+                repo_cfg.git.base_branch,
+                &head_sha[..head_sha.len().min(12)],
+                latest_tag.as_deref().unwrap_or("(none — initial release)"),
+                repo_cfg.release.allow_autonomous_patch,
+                repo_cfg.release.allow_autonomous_minor,
+                repo_cfg.release.allow_autonomous_prerelease,
+                repo_cfg.release.require_human_approval_for_major,
+                if artifact_names.is_empty() {
+                    "(none)".to_string()
+                } else {
+                    artifact_names.join(", ")
+                },
+            );
+
+            Ok(FetchReleaseStewardContextOutput {
+                skip_reason: None,
+                base_sha: head_sha,
+                system_prompt,
+                prompt_packet_md,
+                pool: input.pool,
+                timeout_minutes: repo_cfg.runner.timeout_minutes.min(20),
+                max_project_workitems: project.max_concurrent_workitems,
+            })
+        })
+    }
+
+    fn publish_release_steward_effects<'a>(
+        &'a self,
+        input: tsf_workflows::activities::PublishReleaseStewardEffectsInput,
+    ) -> Pin<
+        Box<
+            dyn Future<
+                    Output = Result<
+                        tsf_workflows::activities::PublishReleaseStewardEffectsOutput,
+                        temporalio_sdk::activities::ActivityError,
+                    >,
+                > + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(async move {
+            use tsf_adapters::ledger::{RunFtsEntry, RunRecord};
+            use tsf_workflows::activities::PublishReleaseStewardEffectsOutput;
+
+            let workitem_id = format!("sched/{}/{}", input.project_id, input.schedule_name);
+            let repo_slug = format!("{}/{}", input.owner, input.repo);
+
+            let (succeeded, detail, outcome, fault_code) = match input.proposal {
+                None => (
+                    false,
+                    input.error_detail.clone().unwrap_or_else(|| {
+                        "ReleaseSteward exited without submitting a ReleaseProposal".into()
+                    }),
+                    None,
+                    input
+                        .fault_code
+                        .or(Some(tsf_policy::fault::FaultCode::SchemaProposalInvalid)),
+                ),
+                Some(proposal) => match self
+                    .execute(ExecuteLibraryReleaseInput {
+                        project_id: input.project_id.clone(),
+                        owner: input.owner.clone(),
+                        repo: input.repo.clone(),
+                        proposal,
+                        human_approved: false,
+                        dry_run: false,
+                        remote_url_override: None,
+                        skip_mirror_sync: true,
+                    })
+                    .await
+                {
+                    Ok(out) => {
+                        let (ok, msg) = match &out {
+                            ExecuteLibraryReleaseOutcome::NoReleaseNeeded { reason } => {
+                                (true, format!("ReleaseSteward deferred release: {reason}"))
+                            }
+                            ExecuteLibraryReleaseOutcome::Blocked { reasons } => (
+                                true,
+                                format!(
+                                    "Release pipeline blocked by eligibility gates: {}",
+                                    reasons.join("; ")
+                                ),
+                            ),
+                            ExecuteLibraryReleaseOutcome::AwaitingHumanApproval {
+                                tag_name,
+                                reason,
+                                ..
+                            } => (
+                                true,
+                                format!(
+                                    "Release '{tag_name}' awaiting human approval (`tsf ctl release cut {} --bump major --approve`): {reason}",
+                                    input.project_id
+                                ),
+                            ),
+                            ExecuteLibraryReleaseOutcome::DryRunApproved { tag_name, .. } => {
+                                (true, format!("Dry-run approved for '{tag_name}'"))
+                            }
+                            ExecuteLibraryReleaseOutcome::PreSmokeFailed {
+                                tag_name,
+                                command,
+                                exit_code,
+                                ..
+                            } => (
+                                false,
+                                format!(
+                                    "Pre-tag consumer smoke failed for '{tag_name}' (`{command}` exit={exit_code}); zero tags pushed"
+                                ),
+                            ),
+                            ExecuteLibraryReleaseOutcome::ArtifactBuildFailed {
+                                tag_name,
+                                artifact_name,
+                                exit_code,
+                                ..
+                            } => (
+                                false,
+                                format!(
+                                    "Release artifact '{artifact_name}' build failed for '{tag_name}' (exit={exit_code}); zero tags pushed"
+                                ),
+                            ),
+                            ExecuteLibraryReleaseOutcome::Published {
+                                tag_name,
+                                release_url,
+                                uploaded_assets,
+                                post_smoke_verified,
+                                ..
+                            } => (
+                                true,
+                                format!(
+                                    "Published SSH-signed release '{tag_name}' at {release_url} (assets={}, post_smoke_verified={post_smoke_verified})",
+                                    uploaded_assets.len()
+                                ),
+                            ),
+                        };
+                        (ok, msg, Some(out), None)
+                    }
+                    Err(err) => (
+                        false,
+                        format!("Release pipeline execution error: {err}"),
+                        None,
+                        Some(tsf_policy::fault::FaultCode::CheckFailed),
+                    ),
+                },
+            };
+
+            let now_ms = current_unix_ms();
+            {
+                let guard = self.cfg.ledger.lock().expect("poisoned RunsLedger mutex");
+                let _ = guard.upsert_run(
+                    &RunRecord {
+                        run_ulid: input.run_id.to_string(),
+                        workitem_id,
+                        project_id: input.project_id,
+                        repo: repo_slug,
+                        task: "release_steward".into(),
+                        tier: "standard".into(),
+                        runner_pool: input.pool.as_str().into(),
+                        harness: input.harness.map(|h| h.as_str().to_string()),
+                        model: input.model,
+                        effort: None,
+                        epoch_id: 0,
+                        base_sha: Some(input.base_sha),
+                        head_sha: None,
+                        failure_bucket: fault_code.map(|f| f.bucket().as_str().to_string()),
+                        fault_code: fault_code.map(|f| f.as_str().to_string()),
+                        failure_sig_hash: None,
+                        duration_ms: Some(input.duration_ms as i64),
+                        turns: None,
+                        input_tokens: Some(input.usage.input_tokens as i64),
+                        output_tokens: Some(input.usage.output_tokens as i64),
+                        cache_read_tokens: Some(input.usage.cache_read_tokens as i64),
+                        thinking_tokens: Some(input.usage.thinking_tokens as i64),
+                        landed_at_ms: None,
+                        archive_pruned_stage: 0,
+                        started_at_ms: input.started_at_ms,
+                        finished_at_ms: Some(now_ms),
+                    },
+                    Some(&RunFtsEntry {
+                        summary_text: detail.clone(),
+                        findings_text: String::new(),
+                        check_excerpt: String::new(),
+                        tool_signatures: String::new(),
+                    }),
+                );
+            }
+
+            Ok(PublishReleaseStewardEffectsOutput {
+                run_id: input.run_id,
+                succeeded,
+                detail,
+                outcome,
+                fault_code,
+            })
+        })
+    }
+}

@@ -16,6 +16,7 @@ mod implement;
 pub mod inception;
 mod mailbox;
 pub mod public_release;
+pub mod release_steward;
 pub mod retro;
 mod review;
 mod rework;

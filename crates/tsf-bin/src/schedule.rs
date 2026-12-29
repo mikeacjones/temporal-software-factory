@@ -401,7 +401,8 @@ pub async fn reconcile_project_schedules(
                     ScheduleTask::Scout
                     | ScheduleTask::Explore
                     | ScheduleTask::Retro
-                    | ScheduleTask::Ratchet => {
+                    | ScheduleTask::Ratchet
+                    | ScheduleTask::ReleaseSteward => {
                         ticket_policy_overrides.insert(d.schedule_id.clone(), sched.ticket_policy);
                         desired.push(d);
                     }
@@ -591,6 +592,15 @@ fn build_scheduled_trigger_input(
                 force_reassess: false,
                 target_version: None,
                 retry_only: false,
+            })
+        }
+        ScheduleTask::ReleaseSteward => {
+            ScheduledTaskKind::ReleaseSteward(tsf_workflows::scheduled::ScheduledReleaseStewardInput {
+                owner: item.owner.clone(),
+                repo: item.repo_name.clone(),
+                prompt_file: item.prompt_file.clone(),
+                pool: item.pool,
+                manual_trigger: false,
             })
         }
     };
@@ -1059,6 +1069,7 @@ pub fn set_manual_trigger(input: &mut ScheduledTriggerInput, manual: bool) {
         ScheduledTaskKind::Retro(r) => r.manual_trigger = manual,
         ScheduledTaskKind::Ratchet(r) => r.manual_trigger = manual,
         ScheduledTaskKind::UpstreamWatch(w) => w.manual_trigger = manual,
+        ScheduledTaskKind::ReleaseSteward(r) => r.manual_trigger = manual,
         ScheduledTaskKind::HotBackups(_)
         | ScheduledTaskKind::WebhookReplay(_)
         | ScheduledTaskKind::ReconcileOrphans(_)

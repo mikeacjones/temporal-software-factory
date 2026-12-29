@@ -1621,6 +1621,25 @@ impl OrchestratorActivities {
         unimplemented!()
     }
 
+    // --- ADR-0026 (Fix #68): Scheduled ReleaseSteward ---
+    /// Preflight `[release].enabled`, commit delta since latest tag, and project schedule budget
+    /// to assemble a bounded read-only `ReleaseSteward` prompt packet.
+    #[activity(name = "fetch_release_steward_context")]
+    pub fn fetch_release_steward_context(
+        input: FetchReleaseStewardContextInput,
+    ) -> FetchReleaseStewardContextOutput {
+        unimplemented!()
+    }
+
+    /// Execute the deterministic 5-stage generic `[release]` pipeline if `ReleaseSteward` proposed
+    /// `CutRelease`, or record `NoReleaseNeeded` cleanly in `RunsLedger`.
+    #[activity(name = "publish_release_steward_effects")]
+    pub fn publish_release_steward_effects(
+        input: PublishReleaseStewardEffectsInput,
+    ) -> PublishReleaseStewardEffectsOutput {
+        unimplemented!()
+    }
+
     /// Preflight single-open-`tsf/retro-*`-PR suppression, daily scheduled-run budget, and
     /// `runs-ledger.db` recurring (`>= 2`) `review-finding@1` / `flake-sighting@1` classes to
     /// assemble a bounded `<= 32 KiB` `Retro` (`heavy` tier) prompt packet (`#50` AC 4).
@@ -2995,6 +3014,68 @@ pub struct PublishWayfinderEffectsOutput {
 }
 
 // --- #50: Scheduled Scout & 1-in-10 Retro ---
+
+/// Input to `OrchestratorActivities::fetch_release_steward_context` (ADR-0026, Fix #68).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FetchReleaseStewardContextInput {
+    pub run_id: RunId,
+    pub project_id: String,
+    pub owner: String,
+    pub repo: String,
+    pub schedule_name: String,
+    #[serde(default)]
+    pub prompt_file: String,
+    pub pool: RunnerPool,
+    #[serde(default)]
+    pub manual_trigger: bool,
+    pub now_ms: i64,
+}
+
+/// Output from `OrchestratorActivities::fetch_release_steward_context`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FetchReleaseStewardContextOutput {
+    #[serde(default)]
+    pub skip_reason: Option<String>,
+    pub base_sha: String,
+    pub system_prompt: String,
+    pub prompt_packet_md: String,
+    pub pool: RunnerPool,
+    pub timeout_minutes: u32,
+    pub max_project_workitems: u32,
+}
+
+/// Input to `OrchestratorActivities::publish_release_steward_effects` (ADR-0026, Fix #68).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PublishReleaseStewardEffectsInput {
+    pub run_id: RunId,
+    pub project_id: String,
+    pub owner: String,
+    pub repo: String,
+    pub schedule_name: String,
+    pub base_sha: String,
+    pub pool: RunnerPool,
+    pub harness: Option<HarnessKind>,
+    pub model: Option<String>,
+    pub proposal: Option<tsf_policy::release_pipeline::ReleaseProposal>,
+    pub fault_code: Option<FaultCode>,
+    pub error_detail: Option<String>,
+    pub usage: UsageStats,
+    pub duration_ms: u64,
+    pub started_at_ms: i64,
+    pub finished_at_ms: i64,
+}
+
+/// Output from `OrchestratorActivities::publish_release_steward_effects`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublishReleaseStewardEffectsOutput {
+    pub run_id: RunId,
+    pub succeeded: bool,
+    pub detail: String,
+    #[serde(default)]
+    pub outcome: Option<tsf_policy::release_pipeline::ExecuteLibraryReleaseOutcome>,
+    #[serde(default)]
+    pub fault_code: Option<FaultCode>,
+}
 
 /// Input to `OrchestratorActivities::fetch_scout_context` (`#50` AC 2 & AC 3).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

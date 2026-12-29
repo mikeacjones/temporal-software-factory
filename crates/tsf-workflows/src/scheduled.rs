@@ -31,8 +31,8 @@ use crate::workitem::{
         publish_brake_retry_policy,
     },
     climb::execute_scheduled_ratchet, explore::execute_scheduled_explore,
-    retro::execute_scheduled_retro, scout::execute_scheduled_scout,
-    upstream_watch::execute_scheduled_upstream_watch,
+    release_steward::execute_scheduled_release_steward, retro::execute_scheduled_retro,
+    scout::execute_scheduled_scout, upstream_watch::execute_scheduled_upstream_watch,
 };
 use crate::{COORDINATOR_WORKFLOW_ID, ORCHESTRATOR_TASK_QUEUE, WorkflowTimingConfig};
 
@@ -144,6 +144,20 @@ pub struct ScheduledUpstreamWatchInput {
     pub retry_only: bool,
 }
 
+/// Payload for a scheduled or manually-triggered `ReleaseSteward` Run (`task = "release_steward"`,
+/// ADR-0026, Fix #68).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScheduledReleaseStewardInput {
+    pub owner: String,
+    pub repo: String,
+    #[serde(default)]
+    pub prompt_file: String,
+    #[serde(default = "default_linux_standard")]
+    pub pool: RunnerPool,
+    #[serde(default)]
+    pub manual_trigger: bool,
+}
+
 /// Maintenance or project task triggered by a Temporal Schedule (or `1-in-10` `Retro` watermark).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -158,6 +172,7 @@ pub enum ScheduledTaskKind {
     Ratchet(ScheduledRatchetInput),
     PostMergeBaseCheck(ScheduledPostMergeBaseCheckInput),
     UpstreamWatch(ScheduledUpstreamWatchInput),
+    ReleaseSteward(ScheduledReleaseStewardInput),
 }
 
 /// Input payload configured on Temporal Schedule actions targeting `ScheduledTriggerWorkflow`.
@@ -241,6 +256,9 @@ impl ScheduledTriggerWorkflow {
             }
             ScheduledTaskKind::UpstreamWatch(watch) => {
                 return execute_scheduled_upstream_watch(ctx, run_id, now_ms, &input, watch).await;
+            }
+            ScheduledTaskKind::ReleaseSteward(rel) => {
+                return execute_scheduled_release_steward(ctx, run_id, now_ms, &input, rel).await;
             }
         };
 
