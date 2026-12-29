@@ -901,4 +901,33 @@ diff --git a/crates/foo/src/bar/mod.rs b/crates/foo/src/bar/mod.rs
         transplant_result: None,
     });
     assert!(!test_only_feature_no_new.passed);
+
+    // Fix #75: Standalone shell script feature + test (`scripts/*-test.sh`) proven Red-on-Base
+    // and Green-on-Head via VerificationContract passes Stage-1 even when the repo's primary
+    // compiled test suite count is unchanged (`1424 == 1424`).
+    let shell_script_feature = evaluate_stage1_adversarial(&Stage1AdversarialEvaluationInput {
+        expected_change_kind: ChangeKind::NewFeature,
+        changed_paths: vec![
+            "COMPATIBILITY.md".into(),
+            "scripts/check-compatibility.sh".into(),
+            "scripts/check-compatibility-test.sh".into(),
+        ],
+        test_globs: vec!["**/*_tests.blood".into(), "scripts/*-test.sh".into()],
+        allow_untested_globs: vec!["COMPATIBILITY.md".into(), "README.md".into()],
+        unified_diff: "diff --git a/scripts/check-compatibility-test.sh b/scripts/check-compatibility-test.sh\n+echo ok\n".into(),
+        base_executed_tests: Some(1424),
+        head_executed_tests: Some(1424),
+        expect_fail_on_base_results: Vec::new(),
+        transplant_result: Some(TransplantExecutionResult {
+            transplanted_paths: vec!["scripts/check-compatibility-test.sh".into()],
+            failure_kind_on_base: RedOnBaseFailureKind::CompileOrMissingSymbol,
+            passed_on_head: true,
+            base_output_excerpt: "sh: 1: scripts/check-compatibility.sh: not found".into(),
+        }),
+    });
+    assert!(
+        shell_script_feature.passed,
+        "standalone shell test proven Red-on-Base + Green-on-Head must pass Stage-1: {:?}",
+        shell_script_feature.failure_reasons
+    );
 }

@@ -1801,8 +1801,21 @@ pub fn evaluate_stage1_adversarial(
 
                 // Require >= 1 net-new passing test on head_sha (unless an explicit
                 // `expect_fail_on_base` contract verification already proved new behavior
-                // failed on `base_sha` and passed on `head_sha`, `#82`).
-                if !valid_expect_fail {
+                // failed on `base_sha` and passed on `head_sha`, `#82`, OR standalone script
+                // tests such as `scripts/*-test.sh` proved Red-on-Base + Green-on-Head via
+                // VerificationContract without decreasing the repo's primary test count, Fix #75).
+                let standalone_script_red_on_base_proven = input.transplant_result.as_ref().is_some_and(|tr| {
+                    tr.passed_on_head
+                        && tr.failure_kind_on_base != RedOnBaseFailureKind::PassedUnexpectedly
+                        && !tr.transplanted_paths.is_empty()
+                        && tr.transplanted_paths.iter().all(|p| {
+                            let lower = p.trim().to_ascii_lowercase();
+                            lower.ends_with(".sh")
+                                || lower.ends_with(".bash")
+                                || lower.ends_with(".zsh")
+                        })
+                });
+                if !valid_expect_fail && !standalone_script_red_on_base_proven {
                     match (input.base_executed_tests, input.head_executed_tests) {
                         (Some(base_count), Some(head_count)) => {
                             if head_count <= base_count {
