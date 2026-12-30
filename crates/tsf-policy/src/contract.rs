@@ -1212,6 +1212,12 @@ pub fn evaluate_base_anchored_repo_config(
                 .into(),
         );
     }
+    if head_cfg.prompts != base.prompts {
+        relaxations.push(
+            "[prompts] project rules were altered from base_sha .tsf.toml (requires human operator change)"
+                .into(),
+        );
+    }
 
     let has_relaxations = !relaxations.is_empty();
     let (force_human_merge, rejected_fault) = if has_relaxations {

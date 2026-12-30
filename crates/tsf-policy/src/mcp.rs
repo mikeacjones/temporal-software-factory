@@ -62,6 +62,30 @@ pub enum AgentTaskRole {
 }
 
 impl AgentTaskRole {
+    /// Complete ordered list of all `AgentTaskRole` variants.
+    pub const ALL: [Self; 20] = [
+        Self::Implement,
+        Self::Rework,
+        Self::AutomatedReview,
+        Self::JudgementCallArbiter,
+        Self::Simplify,
+        Self::AdversarialVerify,
+        Self::Explore,
+        Self::Decompose,
+        Self::Wayfinder,
+        Self::Scout,
+        Self::Ratchet,
+        Self::Retro,
+        Self::PublicRelease,
+        Self::Inception,
+        Self::UpstreamAssess,
+        Self::Optimize,
+        Self::ReleasePrep,
+        Self::DecisionArbiter,
+        Self::ReleaseSteward,
+        Self::DesignStepBack,
+    ];
+
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Implement => "implement",
@@ -84,6 +108,33 @@ impl AgentTaskRole {
             Self::DecisionArbiter => "decision_arbiter",
             Self::ReleaseSteward => "release_steward",
             Self::DesignStepBack => "design_step_back",
+        }
+    }
+
+    /// Parse a canonical `snake_case` role string into an [`AgentTaskRole`].
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            "implement" => Some(Self::Implement),
+            "rework" => Some(Self::Rework),
+            "automated_review" => Some(Self::AutomatedReview),
+            "judgement_call_arbiter" => Some(Self::JudgementCallArbiter),
+            "simplify" => Some(Self::Simplify),
+            "adversarial_verify" => Some(Self::AdversarialVerify),
+            "explore" => Some(Self::Explore),
+            "decompose" => Some(Self::Decompose),
+            "wayfinder" => Some(Self::Wayfinder),
+            "scout" => Some(Self::Scout),
+            "ratchet" => Some(Self::Ratchet),
+            "retro" => Some(Self::Retro),
+            "public_release" => Some(Self::PublicRelease),
+            "inception" => Some(Self::Inception),
+            "upstream_assess" => Some(Self::UpstreamAssess),
+            "optimize" => Some(Self::Optimize),
+            "release_prep" => Some(Self::ReleasePrep),
+            "decision_arbiter" => Some(Self::DecisionArbiter),
+            "release_steward" => Some(Self::ReleaseSteward),
+            "design_step_back" => Some(Self::DesignStepBack),
+            _ => None,
         }
     }
 

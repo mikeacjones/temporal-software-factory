@@ -81,6 +81,7 @@ use tsf_policy::mcp::{
     validate_proposal_structure_with_ci_config, validate_required_screenshots,
     validate_tsf_toml_update,
 };
+use tsf_policy::prompts::render_project_rules_for_role;
 use tsf_policy::skills::{LspPluginsConfig, SkillResolutionProfile};
 use tsf_policy::triage::RunnerFailureKind;
 use tsf_policy::wayfinder::{
@@ -267,6 +268,7 @@ struct ContainerRunContext<'a> {
     require_pr_screenshots_on_globs: &'a [String],
     base_repo_cfg: Option<&'a RepoConfig>,
     base_instructions: &'a BasePinnedInstructions,
+    repo_git_host: &'a tsf_policy::identity::GitHostId,
     home_tar: &'a [u8],
     relay_bin_bytes: &'a [u8],
     max_screenshots: usize,
@@ -685,6 +687,7 @@ impl RunnerAgentRunExecutor {
             base_repo_cfg,
             base_instructions,
             repo_base_skills,
+            repo_git_host,
         ) = if input.role == AgentTaskRole::Inception {
             (
                 Vec::new(),
@@ -696,6 +699,7 @@ impl RunnerAgentRunExecutor {
                 None,
                 BasePinnedInstructions::default(),
                 Vec::new(),
+                tsf_policy::identity::GitHostId::github(),
             )
         } else {
             let checkout_sha = input
@@ -1241,6 +1245,7 @@ impl RunnerAgentRunExecutor {
                 base_repo_cfg,
                 base_instructions,
                 repo_base_skills,
+                repo_git_host,
             )
         };
 
@@ -1353,14 +1358,8 @@ impl RunnerAgentRunExecutor {
                 .as_deref()
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or(&input.base_sha);
-            let eff_git_host = input
-                .git_host
-                .as_deref()
-                .filter(|s| !s.trim().is_empty())
-                .map(|s| tsf_policy::identity::GitHostId(s.trim().to_string()))
-                .unwrap_or_else(tsf_policy::identity::GitHostId::github);
             if let Ok(mirror_path) = BareMirrorStore::in_state_dir(&self.cfg.state_dir)
-                .repo_mirror_path_for_host(&eff_git_host, &input.owner, &input.repo)
+                .repo_mirror_path_for_host(&repo_git_host, &input.owner, &input.repo)
             {
                 let empty_toolchains = std::collections::BTreeMap::new();
                 let cfg_toolchains = base_repo_cfg
@@ -1400,6 +1399,7 @@ impl RunnerAgentRunExecutor {
             let hook_screenshot_globs = Arc::new(require_pr_screenshots_on_globs);
             let hook_base_repo_cfg = Arc::new(base_repo_cfg);
             let hook_base_instructions = Arc::new(base_instructions);
+            let hook_repo_git_host = Arc::new(repo_git_host);
             let hook_home_tar = Arc::new(home_tar_bytes);
             let hook_relay_bin = Arc::new(relay_bin_bytes);
             let hook_ctx_and_drain = ctx_and_drain.clone();
@@ -1418,6 +1418,7 @@ impl RunnerAgentRunExecutor {
                 let screenshot_globs_c = Arc::clone(&hook_screenshot_globs);
                 let base_repo_cfg_c = Arc::clone(&hook_base_repo_cfg);
                 let base_instructions_c = Arc::clone(&hook_base_instructions);
+                let repo_git_host_c = Arc::clone(&hook_repo_git_host);
                 let home_tar_c = Arc::clone(&hook_home_tar);
                 let relay_bin_c = Arc::clone(&hook_relay_bin);
                 let hb_tx_c = hb_tx.clone();
@@ -1445,6 +1446,7 @@ impl RunnerAgentRunExecutor {
                             require_pr_screenshots_on_globs: screenshot_globs_c.as_slice(),
                             base_repo_cfg: base_repo_cfg_c.as_ref().as_ref(),
                             base_instructions: base_instructions_c.as_ref(),
+                            repo_git_host: repo_git_host_c.as_ref(),
                             home_tar: home_tar_c.as_slice(),
                             relay_bin_bytes: relay_bin_c.as_slice(),
                             max_screenshots,
@@ -1619,6 +1621,7 @@ impl RunnerAgentRunExecutor {
                 require_pr_screenshots_on_globs: &require_pr_screenshots_on_globs,
                 base_repo_cfg: base_repo_cfg.as_ref(),
                 base_instructions: &base_instructions,
+                repo_git_host: &repo_git_host,
                 home_tar: &home_tar_bytes,
                 relay_bin_bytes: &relay_bin_bytes,
                 max_screenshots,
@@ -1655,6 +1658,7 @@ impl RunnerAgentRunExecutor {
             require_pr_screenshots_on_globs,
             base_repo_cfg,
             base_instructions,
+            repo_git_host,
             home_tar,
             relay_bin_bytes,
             max_screenshots,
@@ -1918,17 +1922,14 @@ impl RunnerAgentRunExecutor {
                 )
             };
 
-        let repo_git_host_for_ctx = input
-            .git_host
-            .as_deref()
-            .and_then(|raw| tsf_policy::identity::GitHostId::new(raw).ok())
-            .unwrap_or_else(tsf_policy::identity::GitHostId::github);
-        let host_owned_tsf_toml = BareMirrorStore::in_state_dir(&self.cfg.state_dir)
-            .read_host_repo_tsf_toml_for_host(&repo_git_host_for_ctx, &input.owner, &input.repo)
+        let mirrors_for_ctx = BareMirrorStore::in_state_dir(&self.cfg.state_dir);
+        let host_owned_tsf_toml = mirrors_for_ctx
+            .read_host_repo_tsf_toml_for_host(repo_git_host, &input.owner, &input.repo)
             .ok()
             .flatten()
             .and_then(|bytes| String::from_utf8(bytes).ok());
         let host_tsf_ctx_path = format!("{guest_run_dir}/context/tsf.toml");
+        let project_rules_ctx_path = format!("{guest_run_dir}/context/project-rules.md");
 
         let mut effective_system_prompt = if input.role.is_cold_brake() {
             let base_dir = format!("{guest_run_dir}/context/base-instructions");
@@ -2013,6 +2014,37 @@ impl RunnerAgentRunExecutor {
             effective_system_prompt.push_str(&gov_lines.join("\n"));
         }
 
+        let staged_project_rules_md = if let Some(prompts_cfg) =
+            base_repo_cfg.map(|c| &c.prompts).filter(|p| p.is_active())
+        {
+            let loaded_rule_files = match mirrors_for_ctx.load_project_rule_files_for_role(
+                repo_git_host,
+                &input.owner,
+                &input.repo,
+                &input.base_sha,
+                input.role,
+                prompts_cfg,
+            ) {
+                Ok(files) => files,
+                Err(err) => {
+                    return start_fail(format!("load project rule files failed: {err}"));
+                }
+            };
+            if let Some(rendered) = render_project_rules_for_role(
+                input.role,
+                prompts_cfg,
+                &loaded_rule_files,
+                &project_rules_ctx_path,
+            ) {
+                effective_system_prompt.push_str(&rendered.system_prompt_section);
+                Some(rendered.staged_markdown)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
         let mut staged_files: Vec<(&str, String, &str)> = vec![
             (
                 claude_settings_path.as_str(),
@@ -2036,6 +2068,9 @@ impl RunnerAgentRunExecutor {
         ];
         if let Some(host_toml) = host_owned_tsf_toml {
             staged_files.push((host_tsf_ctx_path.as_str(), host_toml, "0444"));
+        }
+        if let Some(rules_md) = staged_project_rules_md {
+            staged_files.push((project_rules_ctx_path.as_str(), rules_md, "0444"));
         }
 
         for (path, content, mode) in staged_files {
@@ -2256,14 +2291,11 @@ impl RunnerAgentRunExecutor {
 
         let mut effective_immutable_globs = input.immutable_globs.clone();
         {
-            let repo_git_host = input
-                .git_host
-                .as_deref()
-                .and_then(|raw| tsf_policy::identity::GitHostId::new(raw).ok())
-                .unwrap_or_else(tsf_policy::identity::GitHostId::github);
-            if BareMirrorStore::in_state_dir(&self.cfg.state_dir)
-                .has_host_repo_tsf_toml_for_host(&repo_git_host, &input.owner, &input.repo)
-            {
+            if mirrors_for_ctx.has_host_repo_tsf_toml_for_host(
+                repo_git_host,
+                &input.owner,
+                &input.repo,
+            ) {
                 for pat in [".tsf.toml", ".tsf/**"] {
                     if !effective_immutable_globs.iter().any(|g| g == pat) {
                         effective_immutable_globs.push(pat.to_string());

@@ -28,6 +28,7 @@ pub mod inception;
 pub mod macos;
 pub mod mcp;
 pub mod perf_guard;
+pub mod prompts;
 pub mod protection;
 pub mod public_release;
 pub mod readiness;

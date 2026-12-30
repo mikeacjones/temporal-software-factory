@@ -62,6 +62,180 @@ pub struct RepoConfig {
     /// Per-project declarative release pipeline configuration (ADR-0026, Fix #67).
     #[serde(default)]
     pub release: ReleaseConfig,
+    /// Project-level engineering prompt rules injected into every matching agent Run
+    /// across all roles and CLI harnesses (ADR-0030).
+    #[serde(default)]
+    pub prompts: PromptsConfig,
+}
+
+fn default_applies_to_all() -> Vec<String> {
+    vec!["all".to_string()]
+}
+
+/// Enforcement severity for a project-level prompt rule (ADR-0030).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RuleSeverity {
+    /// Mandatory blocking invariant enforced by coding, planning, and cold-review roles.
+    #[default]
+    Hard,
+    /// Non-blocking guidance unless paired with a spec or correctness defect.
+    Advisory,
+}
+
+/// Trusted origin for an external Markdown rule file referenced by `[prompts]` (ADR-0030).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RuleFileSource {
+    /// Check host-owned `<repo_configs_dir>/repos/<host>/<owner>/<repo>/<path>` first,
+    /// then fall back to `base_sha:<path>` in the repository bare mirror (never PR `head_sha`).
+    #[default]
+    Auto,
+    /// Strictly read from host-owned `<repo_configs_dir>/repos/<host>/<owner>/<repo>/<path>`.
+    Host,
+    /// Strictly read from `base_sha:<path>` in the repository bare mirror (never PR `head_sha`).
+    RepoBase,
+}
+
+/// Structured inline project rule injected into matching agent roles (ADR-0030).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectRuleConfig {
+    /// Stable lowercase slug identifier (`^[a-z0-9][a-z0-9_-]{0,63}$`) cited in review findings.
+    pub id: String,
+    /// Optional short human-readable title.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// Rule body injected into matching prompts and `/run/context/project-rules.md`.
+    pub text: String,
+    /// Target roles or group aliases (`"all"`, `"coding"`, `"review"`, `"planning"`,
+    /// `"maintenance"`, or exact `AgentTaskRole` snake_case names). Defaults to `["all"]`.
+    #[serde(default = "default_applies_to_all")]
+    pub applies_to: Vec<String>,
+    /// Enforcement severity (`"hard"` by default).
+    #[serde(default)]
+    pub severity: RuleSeverity,
+}
+
+/// External Markdown rule file staged and injected into matching agent roles (ADR-0030).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectRuleFileConfig {
+    /// Safe relative path inside host repo config dir and/or repository `base_sha`.
+    pub path: String,
+    /// Where to resolve `path` from (`"auto"` by default: host config dir first, then `base_sha`).
+    #[serde(default)]
+    pub source: RuleFileSource,
+    /// Target roles or group aliases. Defaults to `["all"]`.
+    #[serde(default = "default_applies_to_all")]
+    pub applies_to: Vec<String>,
+    /// Enforcement severity (`"hard"` by default).
+    #[serde(default)]
+    pub severity: RuleSeverity,
+    /// When `false` (default), a missing file fails Run startup fail-closed; when `true`, skips cleanly.
+    #[serde(default)]
+    pub optional: bool,
+}
+
+/// Project-level prompt rules configuration (`[prompts]`, ADR-0030).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PromptsConfig {
+    /// Lightweight one-liner `[HARD]` rules applied to every role (`applies_to = ["all"]`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub global_rules: Vec<String>,
+    /// Structured inline project rules with explicit IDs, optional role scoping, and severity.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rules: Vec<ProjectRuleConfig>,
+    /// Trusted Markdown rule files resolved from host config dir and/or `base_sha` bare mirror.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rule_files: Vec<ProjectRuleFileConfig>,
+}
+
+impl PromptsConfig {
+    /// Return `true` when at least one global rule, structured rule, or rule file is configured.
+    pub fn is_active(&self) -> bool {
+        !self.global_rules.is_empty() || !self.rules.is_empty() || !self.rule_files.is_empty()
+    }
+
+    /// Validate `[prompts]` slugs, role selectors, rule bodies, and safe relative file paths.
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        for (idx, line) in self.global_rules.iter().enumerate() {
+            if line.trim().is_empty() {
+                return Err(ConfigError::validation(format!(
+                    "prompts.global_rules[{idx}] must not be empty"
+                )));
+            }
+        }
+
+        let mut seen_ids = BTreeSet::new();
+        for rule in &self.rules {
+            if !crate::prompts::is_valid_rule_id(&rule.id) {
+                return Err(ConfigError::validation(format!(
+                    "prompts.rules id '{}' must match ^[a-z0-9][a-z0-9_-]{{0,63}}$",
+                    rule.id
+                )));
+            }
+            if !seen_ids.insert(rule.id.as_str()) {
+                return Err(ConfigError::validation(format!(
+                    "duplicate prompts.rules id '{}'",
+                    rule.id
+                )));
+            }
+            if rule.text.trim().is_empty() {
+                return Err(ConfigError::validation(format!(
+                    "prompts.rules '{}' text must not be empty",
+                    rule.id
+                )));
+            }
+            if rule.applies_to.is_empty() {
+                return Err(ConfigError::validation(format!(
+                    "prompts.rules '{}' applies_to must not be empty (omit or use [\"all\"])",
+                    rule.id
+                )));
+            }
+            for target in &rule.applies_to {
+                if !crate::prompts::is_valid_rule_target(target) {
+                    return Err(ConfigError::validation(format!(
+                        "prompts.rules '{}' has invalid applies_to target '{target}'",
+                        rule.id
+                    )));
+                }
+            }
+        }
+
+        let mut seen_paths = BTreeSet::new();
+        for file in &self.rule_files {
+            if !crate::prompts::is_valid_rule_file_path(&file.path) {
+                return Err(ConfigError::validation(format!(
+                    "prompts.rule_files path '{}' must be a safe relative path without leading '/', '..', or control chars",
+                    file.path
+                )));
+            }
+            if !seen_paths.insert((file.path.as_str(), file.source as u8)) {
+                return Err(ConfigError::validation(format!(
+                    "duplicate prompts.rule_files entry for path '{}'",
+                    file.path
+                )));
+            }
+            if file.applies_to.is_empty() {
+                return Err(ConfigError::validation(format!(
+                    "prompts.rule_files '{}' applies_to must not be empty (omit or use [\"all\"])",
+                    file.path
+                )));
+            }
+            for target in &file.applies_to {
+                if !crate::prompts::is_valid_rule_target(target) {
+                    return Err(ConfigError::validation(format!(
+                        "prompts.rule_files '{}' has invalid applies_to target '{target}'",
+                        file.path
+                    )));
+                }
+            }
+        }
+
+        Ok(())
+    }
 }
 
 /// Opt-in policy for autonomous `.github/workflows/**` edits (ADR-0023, Fix #64).
@@ -1379,6 +1553,8 @@ impl RepoConfig {
         if let Some(models) = &self.models {
             models.validate()?;
         }
+
+        self.prompts.validate()?;
 
         Ok(())
     }
