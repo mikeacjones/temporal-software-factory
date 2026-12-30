@@ -2539,90 +2539,102 @@ impl WebhookProcessor {
                                 );
                             }
                         }
+                    }
+                }
 
-                        // ADR-0025 (Fix #66): When a `tsf:self-heal` repair ticket closes as
-                        // `completed`, resolve the active project quarantine and wake every
-                        // parked WorkItem so normal feature delivery resumes automatically.
-                        let resolved_quarantine = {
-                            let guard = self.ledger.lock().expect("poisoned RunsLedger mutex");
-                            guard
-                                .resolve_and_take_quarantine_wakeups_by_repair_issue(
-                                    &project_id_clone,
-                                    blocker_num,
-                                    tsf_adapters::time::current_unix_ms(),
-                                    &format!(
-                                        "self-heal repair ticket #{blocker_num} closed as completed"
-                                    ),
-                                )
-                                .ok()
-                                .flatten()
-                        };
-                        if let Some(q) = resolved_quarantine {
-                            tracing::info!(
-                                project_id = %project_id_clone,
-                                cluster_key = %q.cluster_key,
-                                repair_issue = blocker_num,
-                                parked_count = q.affected_workitems.len(),
-                                "resolved project failure-cluster quarantine; waking parked WorkItems"
-                            );
-                            for parked_wf_id in q.affected_workitems {
-                                let Some(parked_issue_num) = parked_wf_id
-                                    .rsplit("/issue/")
-                                    .next()
-                                    .and_then(|s| s.parse::<u64>().ok())
-                                else {
-                                    continue;
-                                };
-                                if parked_issue_num == blocker_num {
-                                    continue;
+                // ADR-0025 (Fix #66): When a `tsf:self-heal` repair ticket closes as
+                // `completed`, resolve the active project quarantine and wake every
+                // still-running parked WorkItem via signal-only (`signal_existing_workitem`),
+                // NEVER via `signal_with_start_workitem` so already-closed/completed workitems
+                // are not respawned as zombies (Bug F).
+                if is_issue_closed
+                    && let Some(blocker_num) = issue_number
+                    && close_reason_opt.unwrap_or(BlockerCloseReason::Completed)
+                        == BlockerCloseReason::Completed
+                {
+                    let resolved_quarantine = {
+                        let guard = self.ledger.lock().expect("poisoned RunsLedger mutex");
+                        guard
+                            .resolve_and_take_quarantine_wakeups_by_repair_issue(
+                                &project_id_clone,
+                                blocker_num,
+                                tsf_adapters::time::current_unix_ms(),
+                                &format!(
+                                    "self-heal repair ticket #{blocker_num} closed as completed"
+                                ),
+                            )
+                            .ok()
+                            .flatten()
+                    };
+                    if let Some(q) = resolved_quarantine {
+                        tracing::info!(
+                            project_id = %project_id_clone,
+                            cluster_key = %q.cluster_key,
+                            repair_issue = blocker_num,
+                            parked_count = q.affected_workitems.len(),
+                            "resolved project failure-cluster quarantine; signaling running parked WorkItems"
+                        );
+                        for parked_wf_id in q.affected_workitems {
+                            let Some(parked_issue_num) = parked_wf_id
+                                .rsplit("/issue/")
+                                .next()
+                                .and_then(|s| s.parse::<u64>().ok())
+                            else {
+                                continue;
+                            };
+                            if parked_issue_num == blocker_num {
+                                continue;
+                            }
+                            let wake_signal = WorkItemSignal {
+                                delivery_id: format!(
+                                    "{}:quarantine-wake-{parked_issue_num}",
+                                    delivery.delivery_guid
+                                ),
+                                event_type: "blocker_closed".into(),
+                                action: Some("closed".into()),
+                                sender: sender_clone.clone(),
+                                payload_summary: format!(
+                                    "self-heal repair #{blocker_num} completed; project quarantine '{}' resolved",
+                                    q.cluster_key
+                                ),
+                                issue_number: Some(parked_issue_num),
+                                by_human,
+                                has_tsf_ready_label: Some(true),
+                                close_reason: Some(BlockerCloseReason::Completed),
+                                blocker_issue_number: Some(blocker_num),
+                                remaining_open_blockers: Some(0),
+                                ..Default::default()
+                            };
+                            match self
+                                .trigger_client
+                                .signal_existing_workitem(parked_wf_id.clone(), wake_signal)
+                                .await
+                            {
+                                Ok(true) => {
+                                    tracing::info!(
+                                        project_id = %project_id_clone,
+                                        workflow_id = %parked_wf_id,
+                                        repair_issue = blocker_num,
+                                        "signaled running parked WorkItem after project quarantine resolution"
+                                    );
                                 }
-                                let wake_input = WorkItemWorkflowInput {
-                                    workitem_id: parked_wf_id.clone(),
-                                    project_id: project_id_clone.clone(),
-                                    owner: owner_clone.clone(),
-                                    repo: repo_clone.clone(),
-                                    kind: WorkItemKind::Delivery,
-                                    timing: WorkflowTimingConfig::default(),
-                                    coordinator_workflow_id: None,
-                                    enable_check_execution: false,
-                                    enable_implement_execution: false,
-                                    enable_rework_execution: false,
-                                    autonomy_mode,
-                                    default_pool,
-                                    max_project_workitems,
-                                    operator_login: self.operator_login.clone(),
-                                    base_branch: base_branch.clone(),
-                                    branch_prefix: branch_prefix.clone(),
-                                    continue_as_new_event_threshold: None,
-                                    carried_state: None,
-                                    inception: None,
-                                    enable_explore_execution: false,
-                                    explore_auto_ready,
-                                };
-                                let wake_signal = WorkItemSignal {
-                                    delivery_id: format!(
-                                        "{}:quarantine-wake-{parked_issue_num}",
-                                        delivery.delivery_guid
-                                    ),
-                                    event_type: "blocker_closed".into(),
-                                    action: Some("closed".into()),
-                                    sender: sender_clone.clone(),
-                                    payload_summary: format!(
-                                        "self-heal repair #{blocker_num} completed; project quarantine '{}' resolved",
-                                        q.cluster_key
-                                    ),
-                                    issue_number: Some(parked_issue_num),
-                                    by_human,
-                                    has_tsf_ready_label: Some(true),
-                                    close_reason: Some(BlockerCloseReason::Completed),
-                                    blocker_issue_number: Some(blocker_num),
-                                    remaining_open_blockers: Some(0),
-                                    ..Default::default()
-                                };
-                                let _ = self
-                                    .trigger_client
-                                    .signal_with_start_workitem(wake_input, wake_signal)
-                                    .await;
+                                Ok(false) => {
+                                    tracing::debug!(
+                                        project_id = %project_id_clone,
+                                        workflow_id = %parked_wf_id,
+                                        repair_issue = blocker_num,
+                                        "skipped quarantine-wake for non-running/completed WorkItem"
+                                    );
+                                }
+                                Err(err) => {
+                                    tracing::warn!(
+                                        project_id = %project_id_clone,
+                                        workflow_id = %parked_wf_id,
+                                        repair_issue = blocker_num,
+                                        error = %err,
+                                        "failed signaling parked WorkItem after project quarantine resolution"
+                                    );
+                                }
                             }
                         }
                     }
@@ -3574,11 +3586,13 @@ pub fn should_signal_with_start(routed: &RoutedWebhookDispatch) -> bool {
     }
 }
 
-fn is_temporal_workflow_not_running_error(err_msg: &str) -> bool {
+pub fn is_temporal_workflow_not_running_error(err_msg: &str) -> bool {
     let lower = err_msg.to_ascii_lowercase();
     lower.contains("not found")
         || lower.contains("notfound")
+        || lower.contains("not_found")
         || lower.contains("already completed")
+        || lower.contains("already_completed")
         || lower.contains("workflowexecutionalreadycompleted")
         || lower.contains("workflow execution already completed")
 }

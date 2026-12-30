@@ -1,7 +1,7 @@
 //! Zero-overlap fresh-inode `tsf ctl deploy` (`cargo build --release` → fresh temp inode →
 //! `codesign` against `tsf.keychain-db` → `<tmp-bin> worker --verify-replay` against golden & live
-//! `Running` histories → atomic `rename` → `launchctl kickstart -k`) and `tsf ctl drain`
-//! (`launchctl bootout`) (ADR-0008, Spec §1.2, §3.1).
+//! `Running` histories → atomic `rename` → `launchctl kickstart -k` for `worker` and, when loaded,
+//! `ingress`) and `tsf ctl drain` (`launchctl bootout`) (ADR-0008, Spec §1.2, §3.1).
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -11,7 +11,7 @@ use std::process::Command;
 use clap::Args;
 use thiserror::Error;
 use tsf_adapters::keychain::{CODESIGN_IDENTIFIER, KEYCHAIN_FILENAME, default_state_dir};
-use tsf_adapters::launchd::WORKER_AGENT_LABEL;
+use tsf_adapters::launchd::{INGRESS_AGENT_LABEL, WORKER_AGENT_LABEL};
 use tsf_policy::config::HostConfig;
 
 pub const CODESIGN_BIN: &str = "/usr/bin/codesign";
@@ -173,6 +173,59 @@ pub struct DeployOptions {
     pub skip_codesign: bool,
     pub uid: u32,
     pub worker_label: String,
+    /// Optional ingress LaunchAgent label to kickstart when loaded on this host.
+    /// When `None`, derived from `worker_label` via [`derive_ingress_label`].
+    pub ingress_label: Option<String>,
+}
+
+/// LaunchAgent service target managed during `tsf ctl deploy` cutover.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeployServiceTarget {
+    pub label: String,
+    pub service_target: String,
+    /// When `true`, kickstart + post-kickstart `launchctl print` health check must succeed.
+    /// When `false` (e.g., `com.mikeacjones.tsf.ingress` on non-ingress hosts), an unloaded
+    /// service is skipped cleanly with a log instead of failing deploy.
+    pub required: bool,
+}
+
+/// Derive the companion ingress LaunchAgent label from `worker_label` using the
+/// `com.mikeacjones.tsf.{worker,ingress}` naming convention.
+pub fn derive_ingress_label(worker_label: &str) -> String {
+    if let Some(prefix) = worker_label.strip_suffix(".worker") {
+        format!("{prefix}.ingress")
+    } else {
+        INGRESS_AGENT_LABEL.to_string()
+    }
+}
+
+/// Build the ordered list of LaunchAgent services restarted by `tsf ctl deploy`:
+/// 1. `worker` (required — always kickstarted and verified).
+/// 2. `ingress` (optional — kickstarted and verified whenever loaded on this host).
+pub fn deploy_service_targets(
+    uid: u32,
+    worker_label: &str,
+    ingress_label: Option<&str>,
+) -> Vec<DeployServiceTarget> {
+    let resolved_ingress = ingress_label
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| derive_ingress_label(worker_label));
+
+    let mut targets = vec![DeployServiceTarget {
+        label: worker_label.to_string(),
+        service_target: format!("gui/{uid}/{worker_label}"),
+        required: true,
+    }];
+    if resolved_ingress != worker_label {
+        targets.push(DeployServiceTarget {
+            label: resolved_ingress.clone(),
+            service_target: format!("gui/{uid}/{resolved_ingress}"),
+            required: false,
+        });
+    }
+    targets
 }
 
 /// Resolved options for [`execute_drain`].
@@ -191,6 +244,9 @@ pub struct DeployReport {
     pub replay_stdout: String,
     pub kickstarted: bool,
     pub service_target: String,
+    pub ingress_kickstarted: bool,
+    pub ingress_service_target: Option<String>,
+    pub kickstarted_services: Vec<String>,
 }
 
 /// Summary returned after a successful `tsf ctl drain`.
@@ -239,6 +295,7 @@ pub fn run_ctl_deploy(args: DeployArgs) -> Result<DeployReport, DeployError> {
         skip_codesign: args.skip_codesign,
         uid: current_uid(),
         worker_label: WORKER_AGENT_LABEL.to_string(),
+        ingress_label: Some(INGRESS_AGENT_LABEL.to_string()),
     };
     execute_deploy(&opts, &SystemCommandRunner)
 }
@@ -257,7 +314,9 @@ pub fn run_ctl_drain(args: DrainArgs) -> Result<DrainReport, DeployError> {
 /// 2. `codesign -f --keychain <tsf.keychain-db> -s <CERT_SHA1> -i com.mikeacjones.tsf <tmp-bin>`.
 /// 3. Execute `<tmp-bin> worker --verify-replay` against golden + live `Running` workflows.
 /// 4. Atomically `std::fs::rename(&tmp_bin, &target_bin)`.
-/// 5. Trigger `launchctl kickstart -k gui/<uid>/<worker_label>`.
+/// 5. Trigger `launchctl kickstart -k gui/<uid>/<worker_label>` and verify worker health.
+/// 6. If the companion ingress LaunchAgent (`gui/<uid>/<ingress_label>`) is loaded, kickstart
+///    and verify it too; skip with a log on non-ingress hosts without failing deploy.
 pub fn execute_deploy(
     opts: &DeployOptions,
     runner: &dyn CommandRunner,
@@ -394,21 +453,66 @@ pub fn execute_deploy(
         cleanup_tmp(&temp_bin);
     })?;
 
-    // 7. Trigger LaunchAgent cutover (`launchctl kickstart -k gui/<uid>/com.mikeacjones.tsf.worker`).
-    let service_target = format!("gui/{}/{}", opts.uid, opts.worker_label);
-    let kickstart_args = vec![
-        "kickstart".to_string(),
-        "-k".to_string(),
-        service_target.clone(),
-    ];
-    let kick_out = runner.run(LAUNCHCTL_BIN, &kickstart_args, None)?;
-    if !kick_out.success {
-        return Err(DeployError::LaunchctlFailed {
-            action: "kickstart -k".into(),
-            target: service_target,
-            exit_code: kick_out.exit_code,
-            stderr: kick_out.stderr,
-        });
+    // 7. Trigger LaunchAgent cutover for `worker` (required) and `ingress` (when loaded).
+    let services = deploy_service_targets(
+        opts.uid,
+        &opts.worker_label,
+        opts.ingress_label.as_deref(),
+    );
+    let mut service_target = format!("gui/{}/{}", opts.uid, opts.worker_label);
+    let mut ingress_kickstarted = false;
+    let mut ingress_service_target = None;
+    let mut kickstarted_services = Vec::new();
+
+    for svc in services {
+        if !svc.required {
+            // Probe whether optional companion LaunchAgent (e.g. `com.mikeacjones.tsf.ingress`)
+            // is loaded on this host before kickstarting. Non-ingress hosts skip cleanly.
+            let probe_args = vec!["print".to_string(), svc.service_target.clone()];
+            let probe_out = runner.run(LAUNCHCTL_BIN, &probe_args, None)?;
+            if !probe_out.success {
+                tracing::info!(
+                    service = %svc.service_target,
+                    exit_code = ?probe_out.exit_code,
+                    "companion LaunchAgent not loaded; skipping kickstart (non-ingress host)"
+                );
+                continue;
+            }
+        }
+
+        let kickstart_args = vec![
+            "kickstart".to_string(),
+            "-k".to_string(),
+            svc.service_target.clone(),
+        ];
+        let kick_out = runner.run(LAUNCHCTL_BIN, &kickstart_args, None)?;
+        if !kick_out.success {
+            return Err(DeployError::LaunchctlFailed {
+                action: "kickstart -k".into(),
+                target: svc.service_target,
+                exit_code: kick_out.exit_code,
+                stderr: kick_out.stderr,
+            });
+        }
+
+        let health_args = vec!["print".to_string(), svc.service_target.clone()];
+        let health_out = runner.run(LAUNCHCTL_BIN, &health_args, None)?;
+        if !health_out.success {
+            return Err(DeployError::LaunchctlFailed {
+                action: "print (post-kickstart health check)".into(),
+                target: svc.service_target,
+                exit_code: health_out.exit_code,
+                stderr: health_out.stderr,
+            });
+        }
+
+        if svc.required {
+            service_target = svc.service_target.clone();
+        } else {
+            ingress_kickstarted = true;
+            ingress_service_target = Some(svc.service_target.clone());
+        }
+        kickstarted_services.push(svc.service_target);
     }
 
     Ok(DeployReport {
@@ -418,6 +522,9 @@ pub fn execute_deploy(
         replay_stdout: replay_out.stdout,
         kickstarted: true,
         service_target,
+        ingress_kickstarted,
+        ingress_service_target,
+        kickstarted_services,
     })
 }
 

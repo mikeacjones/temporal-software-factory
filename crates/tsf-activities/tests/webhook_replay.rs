@@ -10,6 +10,7 @@ use temporalio_sdk::activities::ActivityError;
 use tsf_activities::webhook::{
     GitHubWebhookReplayer, IncomingWebhookDelivery, StaticProjectsProvider, WEBHOOK_DELIVERY_TTL_MS,
     WebhookProcessOutcome, WebhookProcessor, WebhookTriggerClient,
+    is_temporal_workflow_not_running_error,
 };
 use tsf_activities::{OpsAlertSink, WebhookReplayExecutor, github_error_to_activity_error};
 use tsf_adapters::git_mirror::BareMirrorStore;
@@ -17,7 +18,7 @@ use tsf_adapters::github::{
     GitHubError, HookDeliveryDetail, HookDeliveryRequest, HookDeliverySummary, HumanSurface,
     OpsFaultReport, OpsIssueSummary, WebhookDeliverySource,
 };
-use tsf_adapters::ledger::{RunsLedger, WebhookDeliveryRow};
+use tsf_adapters::ledger::{ProjectQuarantineRow, RunsLedger, WebhookDeliveryRow};
 use tsf_policy::config::ProjectsConfig;
 use tsf_policy::fault::FaultCode;
 use tsf_policy::webhook::WebhookDropReason;
@@ -2338,4 +2339,177 @@ async fn prefixless_descriptive_branch_routes_pr_and_check_rerequested_to_delive
     assert_eq!(dispatched.len(), 2);
     assert_eq!(dispatched[1].1.issue_number, Some(786));
     assert_eq!(dispatched[1].1.pr_number, Some(808));
+}
+
+#[derive(Default)]
+struct QuarantineWakeTriggerClient {
+    started: Mutex<Vec<(String, WorkItemSignal)>>,
+    signaled_existing: Mutex<Vec<(String, WorkItemSignal, bool)>>,
+    running_workflows: Mutex<std::collections::BTreeSet<String>>,
+}
+
+impl WebhookTriggerClient for QuarantineWakeTriggerClient {
+    fn signal_with_start_workitem<'a>(
+        &'a self,
+        input: WorkItemWorkflowInput,
+        signal: WorkItemSignal,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(async move {
+            self.started
+                .lock()
+                .unwrap()
+                .push((input.workitem_id, signal));
+            Ok(())
+        })
+    }
+
+    fn signal_existing_workitem<'a>(
+        &'a self,
+        workflow_id: String,
+        signal: WorkItemSignal,
+    ) -> Pin<Box<dyn Future<Output = Result<bool, String>> + Send + 'a>> {
+        Box::pin(async move {
+            let is_running = self.running_workflows.lock().unwrap().contains(&workflow_id);
+            self.signaled_existing
+                .lock()
+                .unwrap()
+                .push((workflow_id, signal, is_running));
+            // Mirrors `TemporalTriggerClient::signal_existing_workitem`:
+            // `NotFound` / `WorkflowExecutionAlreadyCompleted` -> benign `Ok(false)`.
+            Ok(is_running)
+        })
+    }
+}
+
+#[tokio::test]
+async fn quarantine_wake_signals_only_running_workitems_and_never_calls_signal_with_start() {
+    // Verify Temporal error classification treats NotFound and WorkflowExecutionAlreadyCompleted
+    // as benign non-running outcomes while preserving transient errors.
+    assert!(is_temporal_workflow_not_running_error(
+        "status: NotFound, message: \"workflow execution not found\""
+    ));
+    assert!(is_temporal_workflow_not_running_error(
+        "status: FailedPrecondition, message: \"WorkflowExecutionAlreadyCompleted\""
+    ));
+    assert!(is_temporal_workflow_not_running_error(
+        "workflow execution already completed"
+    ));
+    assert!(!is_temporal_workflow_not_running_error(
+        "status: Unavailable, message: \"connection reset by peer\""
+    ));
+
+    let ledger = Arc::new(Mutex::new(RunsLedger::open_in_memory().unwrap()));
+    let now_ms = tsf_adapters::time::current_unix_ms();
+
+    // Seed an active project quarantine tied to self-heal repair issue #28 with:
+    // - #15: already merged & closed (NOT running — must NEVER be respawned via SignalWithStart!)
+    // - #16: still running & parked on quarantine (must receive quarantine-wake signal)
+    // - #28: the repair issue itself (must be skipped)
+    {
+        let guard = ledger.lock().unwrap();
+        guard
+            .upsert_active_project_quarantine(&ProjectQuarantineRow {
+                quarantine_id: "q-self-heal-28".into(),
+                project_id: "demo".into(),
+                cluster_key: "CIRefused:sig_broken".into(),
+                fault_code: "CIRefused".into(),
+                action_kind: "open_ci_repair_ticket".into(),
+                summary: "CI broken across tickets".into(),
+                repair_issue_number: Some(28),
+                affected_workitems: vec![
+                    "workitem/mikeacjones/demo-repo/issue/15".into(),
+                    "workitem/mikeacjones/demo-repo/issue/16".into(),
+                    "workitem/mikeacjones/demo-repo/issue/28".into(),
+                ],
+                quarantined_at_ms: now_ms - 60_000,
+                expires_at_ms: now_ms + 3_600_000,
+                resolved_at_ms: None,
+                resolution_detail: None,
+            })
+            .expect("seed active project quarantine");
+    }
+
+    let trigger = Arc::new(QuarantineWakeTriggerClient::default());
+    // Only #16 is currently running; #15 is already completed/closed and #28 is closing now.
+    trigger
+        .running_workflows
+        .lock()
+        .unwrap()
+        .insert("workitem/mikeacjones/demo-repo/issue/16".into());
+
+    let processor = WebhookProcessor::new(
+        ledger.clone(),
+        Arc::new(StaticProjectsProvider::new(sample_projects())),
+        trigger.clone(),
+    );
+
+    let outcome = processor
+        .process_delivery(IncomingWebhookDelivery {
+            delivery_guid: "guid-self-heal-28-closed".into(),
+            owner_app: "mikeacjones".into(),
+            event_type: "issues".into(),
+            payload: json!({
+                "action": "closed",
+                "repository": { "name": "demo-repo", "owner": { "login": "mikeacjones" } },
+                "issue": {
+                    "number": 28,
+                    "state": "closed",
+                    "state_reason": "completed",
+                    "labels": [{ "name": "tsf:self-heal" }]
+                },
+                "sender": { "login": "mikeacjones" }
+            }),
+            received_at_ms: now_ms,
+        })
+        .await
+        .expect("closing self-heal #28 must succeed without failing on completed parked workitems");
+
+    assert_eq!(
+        outcome,
+        WebhookProcessOutcome::IgnoredNoRunningWorkflow {
+            workflow_id: "workitem/mikeacjones/demo-repo/issue/28".into(),
+        }
+    );
+
+    // Regression assertion: `quarantine-wake` MUST NEVER invoke `signal_with_start_workitem`!
+    let started = trigger.started.lock().unwrap();
+    assert!(
+        started.is_empty(),
+        "quarantine-wake must NEVER call signal_with_start_workitem, got: {started:?}"
+    );
+
+    // Verify `signal_existing_workitem` was called for #15 (benign no-op `false`) and #16 (`true`),
+    // and never sent a quarantine-wake signal to #28 itself.
+    let signaled = trigger.signaled_existing.lock().unwrap();
+    let wake_signals: Vec<_> = signaled
+        .iter()
+        .filter(|(_, sig, _)| sig.delivery_id.contains(":quarantine-wake-"))
+        .collect();
+    assert_eq!(
+        wake_signals.len(),
+        2,
+        "expected quarantine-wake signal_existing_workitem calls for #15 and #16 only, got: {wake_signals:?}"
+    );
+
+    let wake_15 = wake_signals
+        .iter()
+        .find(|(wf, _, _)| wf == "workitem/mikeacjones/demo-repo/issue/15")
+        .expect("expected signal_existing_workitem attempt for #15");
+    assert_eq!(wake_15.1.delivery_id, "guid-self-heal-28-closed:quarantine-wake-15");
+    assert!(!wake_15.2, "#15 is already completed so signal_existing_workitem returns false (benign no-op)");
+
+    let wake_16 = wake_signals
+        .iter()
+        .find(|(wf, _, _)| wf == "workitem/mikeacjones/demo-repo/issue/16")
+        .expect("expected signal_existing_workitem delivery for running #16");
+    assert_eq!(wake_16.1.delivery_id, "guid-self-heal-28-closed:quarantine-wake-16");
+    assert!(wake_16.2, "#16 is running so quarantine-wake delivers cleanly");
+
+    // Active quarantine should now be resolved in the ledger.
+    let still_active = ledger
+        .lock()
+        .unwrap()
+        .active_project_quarantine("demo", now_ms + 1_000)
+        .unwrap();
+    assert!(still_active.is_none(), "quarantine must be resolved once self-heal #28 closes");
 }

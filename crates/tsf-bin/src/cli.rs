@@ -286,7 +286,7 @@ pub enum CtlCommands {
     /// Explicitly stage, inspect, or restage pre-tag iOS / `SpokenShelf` releases (`stage`, `status`, `restage`).
     Release(ReleaseArgs),
 
-    /// Build, codesign on a fresh Mach-O inode, verify golden + live replay, rename, and kickstart `tsf worker`.
+    /// Build, codesign on a fresh Mach-O inode, verify golden + live replay, rename, and kickstart `tsf worker` (plus `tsf ingress` when loaded).
     Deploy(DeployArgs),
 
     /// Cleanly quiesce `tsf worker` via `launchctl bootout` for Temporal SQLite maintenance.
@@ -1534,13 +1534,51 @@ async fn run_ctl(command: CtlCommands) -> Result<(), CliError> {
         CtlCommands::Schedule(args) => Ok(run_ctl_schedule(args).await?),
         CtlCommands::Release(args) => Ok(run_ctl_release(args).await?),
         CtlCommands::Deploy(args) => {
+            let state_dir_override = args.state_dir.clone();
             let report = run_ctl_deploy(args)?;
-            println!(
-                "deployed {} (codesigned={}, service={})",
-                report.target_bin.display(),
-                report.codesigned,
-                report.service_target
-            );
+            if report.ingress_kickstarted {
+                let state_dir = state_dir_override
+                    .or_else(|| tsf_adapters::keychain::default_state_dir().ok());
+                let host_cfg = state_dir.as_deref().and_then(|dir| {
+                    std::fs::read_to_string(dir.join("host.toml"))
+                        .ok()
+                        .and_then(|raw| HostConfig::from_toml_str(&raw).ok())
+                });
+                let mut ingress_health_detail = "unverified".to_string();
+                let mut ingress_healthy = false;
+                for attempt in 0..12 {
+                    let check =
+                        crate::doctor_host::check_local_ingress_health(host_cfg.as_ref()).await;
+                    ingress_health_detail = check.detail;
+                    if check.status == tsf_adapters::host_checks::CheckStatus::Pass {
+                        ingress_healthy = true;
+                        break;
+                    }
+                    if attempt < 11 {
+                        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                    }
+                }
+                if !ingress_healthy {
+                    tracing::warn!(
+                        detail = %ingress_health_detail,
+                        "ingress LaunchAgent kickstarted but local /ui/health probe did not pass within retry window"
+                    );
+                }
+                println!(
+                    "deployed {} (codesigned={}, services=[{}], ingress_health={})",
+                    report.target_bin.display(),
+                    report.codesigned,
+                    report.kickstarted_services.join(", "),
+                    ingress_health_detail
+                );
+            } else {
+                println!(
+                    "deployed {} (codesigned={}, service={}, ingress=skipped(not loaded))",
+                    report.target_bin.display(),
+                    report.codesigned,
+                    report.service_target
+                );
+            }
             Ok(())
         }
         CtlCommands::Drain(args) => {

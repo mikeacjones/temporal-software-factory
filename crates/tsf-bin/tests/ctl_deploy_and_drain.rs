@@ -13,11 +13,12 @@ use temporalio_sdk::testing::{
 use temporalio_sdk::{Runtime, Worker, WorkerOptions};
 use tokio::task::LocalSet;
 use tsf_activities::RunnerActivitiesImpl;
-use tsf_adapters::launchd::WORKER_AGENT_LABEL;
+use tsf_adapters::launchd::{INGRESS_AGENT_LABEL, WORKER_AGENT_LABEL};
 use tsf_bin::auth::default_host_config;
 use tsf_bin::ctl_deploy::{
-    CommandOutput, CommandRunner, DeployError, DeployOptions, DrainOptions, SystemCommandRunner,
-    execute_deploy, execute_drain,
+    CommandOutput, CommandRunner, DeployError, DeployOptions, DeployServiceTarget, DrainOptions,
+    SystemCommandRunner, deploy_service_targets, derive_ingress_label, execute_deploy,
+    execute_drain,
 };
 use tsf_workflows::UpgradeWorkflow;
 
@@ -31,11 +32,24 @@ fn write_test_host_toml(state_dir: &Path) {
     fs::write(state_dir.join("host.toml"), rendered).unwrap();
 }
 
-#[derive(Default)]
 struct MockCommandRunner {
     calls: Mutex<Vec<(String, Vec<String>)>>,
     fail_replay_with_tmprl1100: bool,
     passthrough_verify_replay: bool,
+    ingress_loaded: bool,
+    fail_ingress_kickstart: bool,
+}
+
+impl Default for MockCommandRunner {
+    fn default() -> Self {
+        Self {
+            calls: Mutex::new(Vec::new()),
+            fail_replay_with_tmprl1100: false,
+            passthrough_verify_replay: false,
+            ingress_loaded: true,
+            fail_ingress_kickstart: false,
+        }
+    }
 }
 
 impl CommandRunner for MockCommandRunner {
@@ -49,6 +63,30 @@ impl CommandRunner for MockCommandRunner {
             .lock()
             .unwrap()
             .push((program.to_string(), args.to_vec()));
+
+        if program == "/bin/launchctl" {
+            let subcmd = args.first().map(String::as_str);
+            let target = args.last().map(String::as_str).unwrap_or("");
+            if subcmd == Some("print") && target.ends_with(".ingress") && !self.ingress_loaded {
+                return Ok(CommandOutput {
+                    success: false,
+                    exit_code: Some(113),
+                    stdout: String::new(),
+                    stderr: format!("Could not find service \"{target}\" in domain"),
+                });
+            }
+            if subcmd == Some("kickstart")
+                && target.ends_with(".ingress")
+                && self.fail_ingress_kickstart
+            {
+                return Ok(CommandOutput {
+                    success: false,
+                    exit_code: Some(113),
+                    stdout: String::new(),
+                    stderr: format!("failed to kickstart \"{target}\""),
+                });
+            }
+        }
 
         if args.first().map(String::as_str) == Some("worker")
             && args.iter().any(|a| a == "--verify-replay")
@@ -113,12 +151,25 @@ fn deploy_signs_fresh_inode_runs_replay_gate_atomically_renames_and_kickstarts()
         skip_codesign: false,
         uid: 501,
         worker_label: WORKER_AGENT_LABEL.into(),
+        ingress_label: Some(INGRESS_AGENT_LABEL.into()),
     };
 
     let report = execute_deploy(&opts, &runner).expect("deploy should succeed");
     assert_eq!(report.target_bin, target_bin);
     assert!(report.codesigned);
     assert!(report.kickstarted);
+    assert!(report.ingress_kickstarted);
+    assert_eq!(
+        report.ingress_service_target.as_deref(),
+        Some("gui/501/com.mikeacjones.tsf.ingress")
+    );
+    assert_eq!(
+        report.kickstarted_services,
+        vec![
+            format!("gui/501/{WORKER_AGENT_LABEL}"),
+            format!("gui/501/{INGRESS_AGENT_LABEL}"),
+        ]
+    );
 
     // Binary was atomically replaced onto a FRESH Mach-O inode!
     let new_ino = fs::metadata(&target_bin).unwrap().ino();
@@ -130,7 +181,11 @@ fn deploy_signs_fresh_inode_runs_replay_gate_atomically_renames_and_kickstarts()
     );
 
     let calls = runner.calls.lock().unwrap();
-    assert_eq!(calls.len(), 3, "expected codesign -> verify-replay -> launchctl");
+    assert_eq!(
+        calls.len(),
+        7,
+        "expected codesign -> verify-replay -> worker kickstart/print -> ingress print/kickstart/print"
+    );
 
     // 1. codesign against tsf.keychain-db on temp inode
     assert_eq!(calls[0].0, "/usr/bin/codesign");
@@ -149,7 +204,7 @@ fn deploy_signs_fresh_inode_runs_replay_gate_atomically_renames_and_kickstarts()
     assert!(calls[1].1.contains(&"--verify-replay".to_string()));
     assert!(calls[1].1.contains(&"--live".to_string()));
 
-    // 3. launchctl kickstart -k gui/501/com.mikeacjones.tsf.worker
+    // 3-4. launchctl kickstart -k + health print for worker
     assert_eq!(calls[2].0, "/bin/launchctl");
     assert_eq!(
         calls[2].1,
@@ -157,6 +212,38 @@ fn deploy_signs_fresh_inode_runs_replay_gate_atomically_renames_and_kickstarts()
             "kickstart".to_string(),
             "-k".to_string(),
             format!("gui/501/{WORKER_AGENT_LABEL}"),
+        ]
+    );
+    assert_eq!(calls[3].0, "/bin/launchctl");
+    assert_eq!(
+        calls[3].1,
+        vec!["print".to_string(), format!("gui/501/{WORKER_AGENT_LABEL}")]
+    );
+
+    // 5-7. launchctl print (loaded check) -> kickstart -k -> health print for ingress
+    assert_eq!(calls[4].0, "/bin/launchctl");
+    assert_eq!(
+        calls[4].1,
+        vec![
+            "print".to_string(),
+            format!("gui/501/{INGRESS_AGENT_LABEL}")
+        ]
+    );
+    assert_eq!(calls[5].0, "/bin/launchctl");
+    assert_eq!(
+        calls[5].1,
+        vec![
+            "kickstart".to_string(),
+            "-k".to_string(),
+            format!("gui/501/{INGRESS_AGENT_LABEL}"),
+        ]
+    );
+    assert_eq!(calls[6].0, "/bin/launchctl");
+    assert_eq!(
+        calls[6].1,
+        vec![
+            "print".to_string(),
+            format!("gui/501/{INGRESS_AGENT_LABEL}")
         ]
     );
 }
@@ -193,6 +280,7 @@ fn deploy_aborts_on_tmprl1100_without_touching_target_bin_or_launchctl() {
         skip_codesign: false,
         uid: 501,
         worker_label: WORKER_AGENT_LABEL.into(),
+        ingress_label: Some(INGRESS_AGENT_LABEL.into()),
     };
 
     let err = execute_deploy(&opts, &runner).expect_err("deploy MUST abort on [TMPRL1100]");
@@ -302,6 +390,7 @@ async fn deploy_runs_real_tsf_verify_replay_against_golden_and_live_running_work
                 skip_codesign: false,
                 uid: 501,
                 worker_label: WORKER_AGENT_LABEL.into(),
+                ingress_label: Some(INGRESS_AGENT_LABEL.into()),
             };
 
             let deploy_report = tokio::task::spawn_blocking(move || {
@@ -379,4 +468,153 @@ fn cli_exposes_ctl_deploy_and_ctl_drain_help() {
         .output()
         .unwrap();
     assert!(drain_help.status.success());
+}
+
+#[test]
+fn deploy_service_targets_derives_ingress_label_and_orders_worker_before_ingress() {
+    assert_eq!(
+        derive_ingress_label(WORKER_AGENT_LABEL),
+        INGRESS_AGENT_LABEL
+    );
+    assert_eq!(
+        derive_ingress_label("com.example.tsf.worker"),
+        "com.example.tsf.ingress"
+    );
+    assert_eq!(derive_ingress_label("custom.agent"), INGRESS_AGENT_LABEL);
+
+    let derived = deploy_service_targets(501, "com.example.tsf.worker", None);
+    assert_eq!(
+        derived,
+        vec![
+            DeployServiceTarget {
+                label: "com.example.tsf.worker".into(),
+                service_target: "gui/501/com.example.tsf.worker".into(),
+                required: true,
+            },
+            DeployServiceTarget {
+                label: "com.example.tsf.ingress".into(),
+                service_target: "gui/501/com.example.tsf.ingress".into(),
+                required: false,
+            },
+        ]
+    );
+
+    // Explicit override takes precedence over derivation.
+    let explicit = deploy_service_targets(501, WORKER_AGENT_LABEL, Some("com.custom.ingress"));
+    assert_eq!(explicit.len(), 2);
+    assert_eq!(explicit[1].label, "com.custom.ingress");
+    assert_eq!(explicit[1].service_target, "gui/501/com.custom.ingress");
+    assert!(!explicit[1].required);
+}
+
+#[test]
+fn deploy_skips_ingress_kickstart_without_failing_when_ingress_not_loaded() {
+    let dir = TempDir::new().unwrap();
+    let state_dir = dir.path().join("state");
+    write_test_host_toml(&state_dir);
+
+    let bin_dir = dir.path().join("bin");
+    fs::create_dir_all(&bin_dir).unwrap();
+    let target_bin = bin_dir.join("tsf");
+    fs::write(&target_bin, b"old-tsf-v1").unwrap();
+
+    let prebuilt = dir.path().join("release-tsf-v2");
+    fs::write(&prebuilt, b"new-tsf-v2").unwrap();
+
+    let runner = MockCommandRunner {
+        ingress_loaded: false,
+        ..Default::default()
+    };
+    let opts = DeployOptions {
+        workspace_root: dir.path().to_path_buf(),
+        prebuilt_bin: Some(prebuilt),
+        target_bin: target_bin.clone(),
+        state_dir,
+        histories_dir: dir.path().join("histories"),
+        profile: "factory".into(),
+        address: Some("http://127.0.0.1:7333".into()),
+        namespace: Some("factory".into()),
+        skip_live_replay: false,
+        skip_codesign: false,
+        uid: 501,
+        worker_label: WORKER_AGENT_LABEL.into(),
+        ingress_label: None, // exercise derivation from worker_label
+    };
+
+    let report =
+        execute_deploy(&opts, &runner).expect("non-ingress host deploy must succeed cleanly");
+    assert!(report.kickstarted);
+    assert!(!report.ingress_kickstarted);
+    assert_eq!(report.ingress_service_target, None);
+    assert_eq!(
+        report.kickstarted_services,
+        vec![format!("gui/501/{WORKER_AGENT_LABEL}")]
+    );
+
+    let calls = runner.calls.lock().unwrap();
+    // codesign -> verify-replay -> worker kickstart -> worker print -> ingress print (not loaded)
+    assert_eq!(calls.len(), 5);
+    assert_eq!(
+        calls[4],
+        (
+            "/bin/launchctl".to_string(),
+            vec![
+                "print".to_string(),
+                format!("gui/501/{INGRESS_AGENT_LABEL}"),
+            ]
+        )
+    );
+    assert!(
+        !calls.iter().any(|(prog, args)| {
+            prog == "/bin/launchctl"
+                && args.first().map(String::as_str) == Some("kickstart")
+                && args
+                    .last()
+                    .is_some_and(|t| t.contains(INGRESS_AGENT_LABEL))
+        }),
+        "must NOT invoke launchctl kickstart on unloaded ingress agent"
+    );
+}
+
+#[test]
+fn deploy_fails_closed_when_loaded_ingress_kickstart_fails() {
+    let dir = TempDir::new().unwrap();
+    let state_dir = dir.path().join("state");
+    write_test_host_toml(&state_dir);
+
+    let bin_dir = dir.path().join("bin");
+    fs::create_dir_all(&bin_dir).unwrap();
+    let target_bin = bin_dir.join("tsf");
+    fs::write(&target_bin, b"old-tsf-v1").unwrap();
+
+    let prebuilt = dir.path().join("release-tsf-v2");
+    fs::write(&prebuilt, b"new-tsf-v2").unwrap();
+
+    let runner = MockCommandRunner {
+        ingress_loaded: true,
+        fail_ingress_kickstart: true,
+        ..Default::default()
+    };
+    let opts = DeployOptions {
+        workspace_root: dir.path().to_path_buf(),
+        prebuilt_bin: Some(prebuilt),
+        target_bin,
+        state_dir,
+        histories_dir: dir.path().join("histories"),
+        profile: "factory".into(),
+        address: Some("http://127.0.0.1:7333".into()),
+        namespace: Some("factory".into()),
+        skip_live_replay: false,
+        skip_codesign: false,
+        uid: 501,
+        worker_label: WORKER_AGENT_LABEL.into(),
+        ingress_label: Some(INGRESS_AGENT_LABEL.into()),
+    };
+
+    let err = execute_deploy(&opts, &runner)
+        .expect_err("deploy MUST fail closed if a loaded ingress agent fails to kickstart");
+    assert!(
+        matches!(err, DeployError::LaunchctlFailed { ref target, .. } if target == &format!("gui/501/{INGRESS_AGENT_LABEL}")),
+        "expected LaunchctlFailed for ingress target, got: {err:?}"
+    );
 }
