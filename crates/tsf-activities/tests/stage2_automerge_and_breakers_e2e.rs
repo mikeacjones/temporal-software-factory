@@ -215,6 +215,7 @@ struct MockGitHubSurface {
     undrafted_nodes: Mutex<Vec<String>>,
     requested_reviewers_calls: Mutex<Vec<Vec<String>>>,
     squash_merges: Mutex<Vec<(u64, SquashMergePullRequestRequest)>>,
+    merge_outcome_override: Mutex<Option<SquashMergePullRequestOutcome>>,
     check_runs: Mutex<Vec<CreateCheckRunRequest>>,
     pinned_comments: Mutex<Vec<String>>,
     escalation_comments: Mutex<Vec<String>>,
@@ -360,12 +361,16 @@ impl HumanSurface for MockGitHubSurface {
     ) -> BoxGitHubFuture<'a, SquashMergePullRequestOutcome> {
         let mergeable = *self.pr_mergeable.lock().unwrap();
         let current_head = self.pr_head_sha.lock().unwrap().clone();
+        let override_outcome = self.merge_outcome_override.lock().unwrap().clone();
         let req_cl = req.clone();
         self.squash_merges
             .lock()
             .unwrap()
             .push((pr_number, req_cl.clone()));
         Box::pin(async move {
+            if let Some(outcome) = override_outcome {
+                return Ok(outcome);
+            }
             if req_cl.sha != current_head {
                 return Ok(SquashMergePullRequestOutcome::HeadShaMismatch {
                     status: 409,
@@ -1850,6 +1855,160 @@ cmd = "true"
             merges[0].1.merge_method,
             Some(expected_method),
             "repo {repo_name} expected merge_method {expected_method:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn autonomous_merge_http_405_repo_merge_policy_returns_config_error_not_merge_conflict() {
+    let tmp = TempDir::new().unwrap();
+    let state_dir = tmp.path().join("state");
+    fs::create_dir_all(&state_dir).unwrap();
+    write_autonomous_projects_toml(&state_dir);
+
+    let ledger = Arc::new(Mutex::new(
+        RunsLedger::open(state_dir.join("runs-ledger.db")).unwrap(),
+    ));
+    let gh = Arc::new(MockGitHubSurface {
+        pr_draft: Mutex::new(false),
+        pr_mergeable: Mutex::new(Some(true)),
+        pr_head_ref: Mutex::new("tsf/issue-20-blood".into()),
+        pr_head_sha: Mutex::new("head_sha_2020".into()),
+        pr_base_sha: Mutex::new("base_sha_1010".into()),
+        pr_body: Mutex::new("Delivery PR".into()),
+        ..Default::default()
+    });
+
+    let executor = LiveAutonomousMergeExecutor::new(LiveAutonomousMergeExecutorConfig {
+        state_dir: state_dir.clone(),
+        ledger,
+        github: Arc::clone(&gh) as Arc<dyn HumanSurface>,
+        trigger_client: None,
+    });
+
+    let make_input = |seq: u128| ExecuteAutonomousMergeInput {
+        run_id: RunId::from_parts(1_780_400_000_000, seq),
+        workitem_id: "workitem/mikeacjones/demo/issue/20".into(),
+        project_id: "demo".into(),
+        owner: "mikeacjones".into(),
+        repo: "demo".into(),
+        pr_number: 30,
+        issue_number: Some(20),
+        head_sha: "head_sha_2020".into(),
+        base_sha: "base_sha_1010".into(),
+        head_branch_hint: Some("tsf/issue-20-blood".into()),
+        epoch_id: 1,
+        force_human_merge: false,
+        operator_login: "mikeacjones".into(),
+    };
+
+    // 1. HTTP 405 "Rebase merges are not allowed on this repository." -> non-retryable repo-config
+    //    error naming `allow_rebase_merge`, NEVER `AutonomousMergeDisposition::MergeConflict`!
+    *gh.merge_outcome_override.lock().unwrap() = Some(SquashMergePullRequestOutcome::NotMergeable {
+        status: 405,
+        message: "Rebase merges are not allowed on this repository.".into(),
+    });
+    let err = executor
+        .execute_autonomous_merge(make_input(1))
+        .await
+        .expect_err("HTTP 405 repo merge-method refusal must NOT return Ok(MergeConflict)");
+    let err_msg = match err {
+        temporalio_sdk::activities::ActivityError::Application(app) => {
+            assert!(
+                app.is_non_retryable(),
+                "repo merge-method policy refusal must be non-retryable"
+            );
+            app.to_string()
+        }
+        other => panic!("expected ActivityError::Application, got: {other:?}"),
+    };
+    assert!(
+        err_msg.contains("allow_rebase_merge"),
+        "expected error to name `allow_rebase_merge`, got: {err_msg}"
+    );
+    assert!(
+        err_msg.contains("not a merge conflict"),
+        "expected error to explain this is a repo configuration error, got: {err_msg}"
+    );
+
+    // 2. Squash & merge-commit policy refusals also return clear repo-config errors.
+    for (seq, msg, expected_setting) in [
+        (
+            2,
+            "Squash merges are not allowed on this repository.",
+            "allow_squash_merge",
+        ),
+        (
+            3,
+            "Merge commits are not allowed on this repository.",
+            "allow_merge_commit",
+        ),
+    ] {
+        *gh.merge_outcome_override.lock().unwrap() =
+            Some(SquashMergePullRequestOutcome::NotMergeable {
+                status: 405,
+                message: msg.into(),
+            });
+        let err = executor
+            .execute_autonomous_merge(make_input(seq))
+            .await
+            .expect_err("HTTP 405 policy refusal must return Err");
+        let err_msg = match err {
+            temporalio_sdk::activities::ActivityError::Application(app) => {
+                assert!(
+                    app.is_non_retryable(),
+                    "repo merge-method policy refusal must be non-retryable"
+                );
+                app.to_string()
+            }
+            other => panic!("expected ActivityError::Application, got: {other:?}"),
+        };
+        assert!(
+            err_msg.contains(expected_setting),
+            "expected `{expected_setting}` in error for `{msg}`, got: {err_msg}"
+        );
+    }
+
+    // 3. Real HTTP 405 "Pull Request is not mergeable" STILL maps to MergeConflict!
+    *gh.merge_outcome_override.lock().unwrap() = Some(SquashMergePullRequestOutcome::NotMergeable {
+        status: 405,
+        message: "Pull Request is not mergeable".into(),
+    });
+    let conflict_405 = executor
+        .execute_autonomous_merge(make_input(4))
+        .await
+        .expect("HTTP 405 Pull Request is not mergeable must still map to MergeConflict");
+    assert!(
+        matches!(
+            conflict_405.disposition,
+            AutonomousMergeDisposition::MergeConflict { ref detail, .. }
+                if detail.contains("HTTP 405: Pull Request is not mergeable")
+        ),
+        "unexpected disposition for real 405 conflict: {:?}",
+        conflict_405.disposition
+    );
+
+    // 4. HTTP 409 and HTTP 422 conflicts remain completely intact.
+    for (seq, status, msg) in [
+        (5, 409, "Merge conflict"),
+        (6, 422, "Update is not a fast forward"),
+    ] {
+        *gh.merge_outcome_override.lock().unwrap() =
+            Some(SquashMergePullRequestOutcome::NotMergeable {
+                status,
+                message: msg.into(),
+            });
+        let conflict = executor
+            .execute_autonomous_merge(make_input(seq))
+            .await
+            .expect("HTTP 409/422 conflict must still map to MergeConflict");
+        assert!(
+            matches!(
+                conflict.disposition,
+                AutonomousMergeDisposition::MergeConflict { .. }
+            ),
+            "expected MergeConflict for HTTP {status} {msg}, got: {:?}",
+            conflict.disposition
         );
     }
 }

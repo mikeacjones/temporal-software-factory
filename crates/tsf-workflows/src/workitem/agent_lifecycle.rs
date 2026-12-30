@@ -144,8 +144,11 @@ pub(crate) async fn execute_child_agent_run(
                 let dedupe_ready_burst = ctx
                     .state(|s| s.mailbox_has_ready_label_burst_while_exploring(active_run))
                     && ctx.patched(super::P4H_DEDUPE_READY_BURST_AND_EXPLORE_HALT_PATCH);
+                let rework_budget_v2 = ctx
+                    .state(|s| s.mailbox_has_conflict_rework_signal(input.enable_rework_execution))
+                    && ctx.patched(super::REWORK_BUDGET_V2_PATCH);
                 let should_cancel = ctx.state_mut(|s| {
-                    s.process_mailbox_with_rework_opts_v2(
+                    s.process_mailbox_with_rework_opts_v3(
                         checks_enabled,
                         input.enable_implement_execution,
                         input.enable_rework_execution,
@@ -153,6 +156,7 @@ pub(crate) async fn execute_child_agent_run(
                         provider_qualified_cancel,
                         companion_queues,
                         dedupe_ready_burst,
+                        rework_budget_v2,
                     )
                 });
                 if should_cancel {
@@ -326,13 +330,16 @@ pub(crate) async fn execute_parallel_child_agent_runs(
                 ctx.patched(super::P4H_PROVIDER_QUALIFIED_CANCEL_PATCH);
             let companion_queues = ctx.state(|s| s.mailbox_needs_companion_downstream_queues())
                 && ctx.patched(super::P4H_COMPANION_DOWNSTREAM_QUEUES_PATCH);
+            let rework_budget_v2 = ctx
+                .state(|s| s.mailbox_has_conflict_rework_signal(input.enable_rework_execution))
+                && ctx.patched(super::REWORK_BUDGET_V2_PATCH);
             let active_for_cancel = if res_a.is_none() {
                 active_run_a
             } else {
                 active_run_b
             };
             let should_cancel = ctx.state_mut(|s| {
-                s.process_mailbox_with_rework_opts_v2(
+                s.process_mailbox_with_rework_opts_v3(
                     checks_enabled,
                     input.enable_implement_execution,
                     input.enable_rework_execution,
@@ -340,6 +347,7 @@ pub(crate) async fn execute_parallel_child_agent_runs(
                     provider_qualified_cancel,
                     companion_queues,
                     false,
+                    rework_budget_v2,
                 )
             });
             if should_cancel {
@@ -725,12 +733,14 @@ pub(crate) async fn handle_coding_agent_failure(
         let trigger = pending.trigger.clone();
         let allow_rebase = pending.allow_force_with_lease_rebase;
         let escalation_enabled = ctx.patched(super::FIX_REWORK_ESCALATION_CONVERGENCE_PATCH);
+        let rework_budget_v2 = ctx.patched(super::REWORK_BUDGET_V2_PATCH);
         ctx.state_mut(|s| {
-            s.try_wake_automated_rework_with_escalation(
+            s.try_wake_automated_rework_v2(
                 fault_code,
                 trigger,
                 allow_rebase,
                 escalation_enabled,
+                rework_budget_v2,
             );
         });
         return Ok(());

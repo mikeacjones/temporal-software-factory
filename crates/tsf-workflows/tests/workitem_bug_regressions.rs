@@ -1130,16 +1130,17 @@ async fn issue_72_skip_review_cancels_active_review_and_publishes_neutral_immedi
                 "active AutomatedReview activity must observe cancellation"
             );
 
-            let st = state.lock().unwrap();
-            let skipped_published = st
-                .published_review_effects
-                .iter()
-                .any(|e| matches!(&e.effect, ReviewEffectKind::SkipReviewNeutral { .. }));
-            let handed_off = st
-                .published_review_effects
-                .iter()
-                .any(|e| matches!(&e.effect, ReviewEffectKind::HandoffToHumanReview { .. }));
-            drop(st);
+            let (skipped_published, handed_off) = {
+                let st = state.lock().unwrap();
+                (
+                    st.published_review_effects
+                        .iter()
+                        .any(|e| matches!(&e.effect, ReviewEffectKind::SkipReviewNeutral { .. })),
+                    st.published_review_effects.iter().any(|e| {
+                        matches!(&e.effect, ReviewEffectKind::HandoffToHumanReview { .. })
+                    }),
+                )
+            };
             assert!(skipped_published, "must publish SkipReviewNeutral");
             assert!(
                 handed_off,
@@ -2042,23 +2043,24 @@ async fn external_ci_pending_holds_draft_and_wakes_on_check_run_completed_to_han
                 "PR must transition to awaiting_human_review and undraft once external CI turns AllGreen"
             );
 
-            let st = state.lock().unwrap();
-            assert!(
-                st.external_ci_inspect_calls >= 3,
-                "expected >= 3 inspect_external_ci polls, got {}",
-                st.external_ci_inspect_calls
-            );
-            assert!(
-                st.published_review_effects
-                    .iter()
-                    .any(|e| matches!(e.effect, ReviewEffectKind::HandoffToHumanReview { .. })),
-                "expected explicit HandoffToHumanReview only after AllGreen"
-            );
-            assert!(
-                st.rework_triggers.is_empty(),
-                "pending->green external CI must not trigger rework"
-            );
-            drop(st);
+            {
+                let st = state.lock().unwrap();
+                assert!(
+                    st.external_ci_inspect_calls >= 3,
+                    "expected >= 3 inspect_external_ci polls, got {}",
+                    st.external_ci_inspect_calls
+                );
+                assert!(
+                    st.published_review_effects
+                        .iter()
+                        .any(|e| matches!(e.effect, ReviewEffectKind::HandoffToHumanReview { .. })),
+                    "expected explicit HandoffToHumanReview only after AllGreen"
+                );
+                assert!(
+                    st.rework_triggers.is_empty(),
+                    "pending->green external CI must not trigger rework"
+                );
+            }
 
             handle
                 .signal(WorkItemWorkflow::close, (), WorkflowSignalOptions::default())
@@ -2197,29 +2199,30 @@ async fn external_ci_failed_holds_draft_and_wakes_rework_with_failure_details() 
                 "failed external CI must wake Rework and never undraft the PR"
             );
 
-            let st = state.lock().unwrap();
-            assert!(
-                !st.published_review_effects
-                    .iter()
-                    .any(|e| matches!(e.effect, ReviewEffectKind::HandoffToHumanReview { .. })),
-                "HandoffToHumanReview must NEVER be called when external CI is red"
-            );
-            assert_eq!(st.rework_triggers.len(), 1);
-            match &st.rework_triggers[0] {
-                ReworkTriggerSpec::ExternalCiFailed {
-                    head_sha: sha,
-                    failed_checks,
-                } => {
-                    assert_eq!(sha, &head_sha);
-                    assert_eq!(failed_checks.len(), 1);
-                    assert_eq!(
-                        failed_checks[0].name,
-                        "unit-test (aarch64-macos, ReleaseSafe)"
-                    );
+            {
+                let st = state.lock().unwrap();
+                assert!(
+                    !st.published_review_effects
+                        .iter()
+                        .any(|e| matches!(e.effect, ReviewEffectKind::HandoffToHumanReview { .. })),
+                    "HandoffToHumanReview must NEVER be called when external CI is red"
+                );
+                assert_eq!(st.rework_triggers.len(), 1);
+                match &st.rework_triggers[0] {
+                    ReworkTriggerSpec::ExternalCiFailed {
+                        head_sha: sha,
+                        failed_checks,
+                    } => {
+                        assert_eq!(sha, &head_sha);
+                        assert_eq!(failed_checks.len(), 1);
+                        assert_eq!(
+                            failed_checks[0].name,
+                            "unit-test (aarch64-macos, ReleaseSafe)"
+                        );
+                    }
+                    other => panic!("expected ExternalCiFailed rework trigger, got {other:?}"),
                 }
-                other => panic!("expected ExternalCiFailed rework trigger, got {other:?}"),
             }
-            drop(st);
 
             handle
                 .signal(WorkItemWorkflow::close, (), WorkflowSignalOptions::default())
@@ -2354,13 +2357,14 @@ async fn external_ci_cancelled_holds_draft_without_spurious_rework_until_rerun_g
                 "cancelled external CI must hand off cleanly once re-run passes"
             );
 
-            let st = state.lock().unwrap();
-            assert!(
-                st.rework_triggers.is_empty(),
-                "cancelled external CI must NOT trigger spurious code rework"
-            );
-            assert!(st.external_ci_inspect_calls >= 2);
-            drop(st);
+            {
+                let st = state.lock().unwrap();
+                assert!(
+                    st.rework_triggers.is_empty(),
+                    "cancelled external CI must NOT trigger spurious code rework"
+                );
+                assert!(st.external_ci_inspect_calls >= 2);
+            }
 
             handle
                 .signal(WorkItemWorkflow::close, (), WorkflowSignalOptions::default())

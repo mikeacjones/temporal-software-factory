@@ -2326,7 +2326,7 @@ async fn fix_30_stage1_accepts_oom_bugfix_when_head_passes_and_base_ooms() {
     std::fs::create_dir_all(&state_dir).unwrap();
     std::fs::create_dir_all(&cache_dir).unwrap();
 
-    run_git(&tmp.path().to_path_buf(), &["init", "--bare", remote_bare.to_str().unwrap()]);
+    run_git(tmp.path(), &["init", "--bare", remote_bare.to_str().unwrap()]);
     run_git(&seed, &["init", "-b", "main"]);
     run_git(&seed, &["config", "user.name", "TSF Test"]);
     run_git(&seed, &["config", "user.email", "test@tsf.local"]);

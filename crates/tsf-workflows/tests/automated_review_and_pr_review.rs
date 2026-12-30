@@ -24,9 +24,7 @@ use tsf_policy::mcp::{
     JudgementCallDispositionsProposal, ReviewFinding, ReviewVerdictProposal, RunProposal,
     SimplifyOutcomeProposal,
 };
-use tsf_policy::review::{
-    OpenReviewThread, SIMPLIFY_DIFF_VERBATIM_DIRECTIVE, evaluate_review_verdict_conclusion,
-};
+use tsf_policy::review::{OpenReviewThread, evaluate_review_verdict_conclusion};
 use tsf_policy::triage::{BaseCheckResult, RunnerFailureKind};
 use tsf_policy::workitem::{
     QuietHoursConfig, WorkItemKind, compute_waking_deadline_ms,
@@ -3112,6 +3110,14 @@ async fn issue_99_judgement_call_arbiter_reworks_capped_at_1_per_epoch() {
                 "second JudgementCallArbiter Rework in same epoch must be capped at 1"
             );
             assert_eq!(snap.arbiter_reworks_in_epoch, 1);
+            assert_eq!(
+                snap.polish_rework_attempts_in_epoch, 1,
+                "optional JudgementCallArbiter polish rework must be tracked in polish_rework_attempts_in_epoch"
+            );
+            assert_eq!(
+                snap.rework_attempts_in_epoch, 0,
+                "optional JudgementCallArbiter polish rework (blocking_count == 0) must NOT consume defect rework_attempts_in_epoch"
+            );
             assert_eq!(snap.completed_review_runs, 2);
 
             {

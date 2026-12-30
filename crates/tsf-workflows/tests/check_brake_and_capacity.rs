@@ -1170,3 +1170,151 @@ async fn coordinator_set_project_paused_blocks_queued_leases_until_resumed() {
 
     env.shutdown().await.expect("shutdown ephemeral Temporal");
 }
+
+#[tokio::test]
+async fn coordinator_stage_priority_preempts_explore_implement_and_preserves_tier_fifo() {
+    use tsf_policy::capacity::CliSlotKind;
+    use tsf_workflows::coordinator::StagedLeaseRequest;
+
+    let env = WorkflowEnvironment::start_local(
+        LocalWorkflowEnvironmentOptions::builder()
+            .client_options(ClientOptions::new("factory").build())
+            .server_executable(EphemeralExe::ExistingPath(
+                "/opt/homebrew/bin/temporal".into(),
+            ))
+            .build(),
+    )
+    .await
+    .expect("start ephemeral Temporal");
+    let client = env.client().clone();
+    let runtime = Runtime::from_current_tokio(Default::default()).unwrap();
+
+    let mut orch_worker = Worker::new(
+        &runtime,
+        client.clone(),
+        WorkerOptions::new(ORCHESTRATOR_TASK_QUEUE)
+            .register_workflow::<CapacityCoordinatorWorkflow>()
+            .unwrap()
+            .build(),
+    )
+    .unwrap();
+    let orch_shutdown = orch_worker.shutdown_handle();
+
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async move {
+            let t_orch = tokio::task::spawn_local(async move {
+                let _ = orch_worker.run().await;
+            });
+
+            let budget = CapacityBudget {
+                max_concurrent_agy: 1,
+                ..CapacityBudget::default()
+            };
+            let coord = client
+                .start_workflow(
+                    CapacityCoordinatorWorkflow::run,
+                    CoordinatorInput {
+                        timing: WorkflowTimingConfig::fast_test(),
+                        budget,
+                    },
+                    WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, COORDINATOR_WORKFLOW_ID)
+                        .build(),
+                )
+                .await
+                .unwrap();
+
+            let mk = |seq: u128, prio: LeasePriority, stage: &str| StagedLeaseRequest {
+                lease: tsf_policy::capacity::LeaseRequest {
+                    run_id: RunId::from_parts(1_767_900_000_000 + seq as u64, seq),
+                    pool: RunnerPool::LinuxStandard,
+                    cli_slot: Some(CliSlotKind::Agy),
+                    fallback_cli_slot: None,
+                    project_id: "temporal-sdk-blood".into(),
+                    workitem_id: Some(format!("workitem/o/r/issue/{seq}")),
+                    priority: prio,
+                    max_project_workitems: 10,
+                    trusted_macos_release: false,
+                    capacity_group: None,
+                    memory_mib: None,
+                    maintenance_barrier: false,
+                },
+                stage: Some(stage.into()),
+            };
+
+            let holder = mk(1, LeasePriority::P3, "implement");
+            let explore = mk(2, LeasePriority::P3, "explore");
+            let impl_1 = mk(3, LeasePriority::P3, "implement");
+            let rework = mk(4, LeasePriority::P2, "rework");
+            let review_1 = mk(5, LeasePriority::P2, "automated_review");
+            let adv_2 = mk(6, LeasePriority::P2, "adversarial_verify");
+            let arbiter = mk(7, LeasePriority::P2, "judgement_call_arbiter");
+
+            // Use external_poll via enqueue_lease for holder so coordinator doesn't wait on an
+            // external RunWorkflow signal for it, then submit staged requests via request_lease.
+            coord
+                .signal(
+                    CapacityCoordinatorWorkflow::enqueue_lease,
+                    holder.lease.clone(),
+                    WorkflowSignalOptions::default(),
+                )
+                .await
+                .unwrap();
+
+            for req in [
+                explore.clone(),
+                impl_1.clone(),
+                rework.clone(),
+                review_1.clone(),
+                adv_2.clone(),
+                arbiter.clone(),
+            ] {
+                coord
+                    .signal(
+                        CapacityCoordinatorWorkflow::request_lease,
+                        req,
+                        WorkflowSignalOptions::default(),
+                    )
+                    .await
+                    .unwrap();
+            }
+
+            let st = coord
+                .query(
+                    CapacityCoordinatorWorkflow::status,
+                    (),
+                    WorkflowQueryOptions::default(),
+                )
+                .await
+                .unwrap();
+            assert!(st.active_leases.contains_key(&holder.lease.run_id));
+            assert_eq!(
+                st.queued_run_ids,
+                vec![
+                    arbiter.lease.run_id,
+                    review_1.lease.run_id,
+                    adv_2.lease.run_id,
+                    rework.lease.run_id,
+                    impl_1.lease.run_id,
+                    explore.lease.run_id,
+                ],
+                "coordinator queue must order arbiter(5) > review/adv(4 FIFO) > rework(3) > implement(1) > explore(0)"
+            );
+
+            coord
+                .signal(
+                    CapacityCoordinatorWorkflow::shutdown,
+                    (),
+                    WorkflowSignalOptions::default(),
+                )
+                .await
+                .unwrap();
+            coord.get_result(Default::default()).await.unwrap();
+
+            orch_shutdown();
+            t_orch.await.unwrap();
+        })
+        .await;
+
+    env.shutdown().await.expect("shutdown ephemeral Temporal");
+}

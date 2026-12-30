@@ -615,11 +615,12 @@ cmd = "true"
         ),
         "expected PreSmokeFailed, got {outcome:?}"
     );
-    let g = gh_state.lock().unwrap();
-    assert!(g.created_releases.is_empty(), "must never publish release on smoke failure");
-    assert_eq!(g.repair_issues.len(), 1, "must open 1 self-heal repair ticket");
-    assert!(g.repair_issues[0].2.contains("capability refused"));
-    drop(g);
+    {
+        let g = gh_state.lock().unwrap();
+        assert!(g.created_releases.is_empty(), "must never publish release on smoke failure");
+        assert_eq!(g.repair_issues.len(), 1, "must open 1 self-heal repair ticket");
+        assert!(g.repair_issues[0].2.contains("capability refused"));
+    }
 
     let rows = ledger.lock().unwrap().list_library_releases("demo-smoke", 10).unwrap();
     assert_eq!(rows.len(), 1);

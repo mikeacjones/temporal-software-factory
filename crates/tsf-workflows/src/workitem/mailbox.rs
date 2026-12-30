@@ -8,6 +8,7 @@ use tsf_policy::config::AutonomyMode;
 use tsf_policy::explore::ExploreTriggerMode;
 use tsf_policy::fault::{CheckRunConclusion, FaultCode};
 use tsf_policy::implement::{is_bot_status_comment, parse_clarification_marker};
+use tsf_policy::mcp::ReviewFinding;
 use tsf_policy::review::AUTOMATED_REVIEW_CHECK_NAME;
 use tsf_policy::wayfinder::{
     WayfinderTicketMode, classify_wayfinder_label, parse_wayfinder_turn_marker,
@@ -24,10 +25,11 @@ use super::feature_planning::ApproveFeaturePlanSignal;
 use super::wayfinder::PendingWayfinder;
 use super::{
     CompanionWorkItemState, MAX_AUTONOMOUS_REWORK_ATTEMPTS_PER_EPOCH,
-    MAX_CONFLICT_REWORK_PER_EPOCH, MAX_REWORK_ATTEMPTS_PER_EPOCH, PendingAdversarial, PendingCheck,
-    PendingClimb, PendingExplore, PendingLifecycleEffect, PendingReview, PendingRework,
-    PendingSkipReview, PendingSkipVerify, RejectedClarificationNotice, WorkItemSignal,
-    WorkItemWorkflow, scoped_review_idempotency_key,
+    MAX_AUTONOMOUS_REWORK_ATTEMPTS_PER_EPOCH_V2, MAX_CONFLICT_REWORK_PER_EPOCH,
+    MAX_POLISH_REWORK_ATTEMPTS_PER_EPOCH, MAX_REWORK_ATTEMPTS_PER_EPOCH, PendingAdversarial,
+    PendingCheck, PendingClimb, PendingExplore, PendingLifecycleEffect, PendingReview,
+    PendingRework, PendingSkipReview, PendingSkipVerify, RejectedClarificationNotice,
+    WorkItemSignal, WorkItemWorkflow, scoped_review_idempotency_key,
 };
 
 fn cancel_non_coding(active_run: ActiveChildRun<'_>) -> bool {
@@ -216,6 +218,7 @@ impl WorkItemWorkflow {
         self.simplify_passes_this_epoch = 0;
         self.polish_attempted_this_epoch = false;
         self.arbiter_reworks_in_epoch = 0;
+        self.polish_rework_attempts_in_epoch = 0;
         self.consecutive_runner_faults = 0;
         self.seen_signatures_in_epoch.clear();
         self.halted = false;
@@ -273,6 +276,25 @@ impl WorkItemWorkflow {
         );
     }
 
+    /// Effective per-epoch defect rework attempt cap (`3` for `human_merge`, `4` for unpatched
+    /// `autonomous_squash` with escalation, and `6` for `autonomous_squash` under
+    /// `rework-budget-v2`).
+    pub(crate) fn effective_defect_rework_cap(
+        &self,
+        escalation_enabled: bool,
+        rework_budget_v2: bool,
+    ) -> u8 {
+        if rework_budget_v2 && self.autonomy_mode == Some(AutonomyMode::AutonomousSquash) {
+            MAX_AUTONOMOUS_REWORK_ATTEMPTS_PER_EPOCH_V2
+        } else if escalation_enabled
+            && self.autonomy_mode == Some(AutonomyMode::AutonomousSquash)
+        {
+            MAX_AUTONOMOUS_REWORK_ATTEMPTS_PER_EPOCH
+        } else {
+            MAX_REWORK_ATTEMPTS_PER_EPOCH
+        }
+    }
+
     pub(crate) fn try_wake_automated_rework_with_escalation(
         &mut self,
         triggering_fault: FaultCode,
@@ -280,18 +302,29 @@ impl WorkItemWorkflow {
         allow_force_with_lease_rebase: bool,
         escalation_enabled: bool,
     ) {
+        self.try_wake_automated_rework_v2(
+            triggering_fault,
+            trigger,
+            allow_force_with_lease_rebase,
+            escalation_enabled,
+            false,
+        );
+    }
+
+    pub(crate) fn try_wake_automated_rework_v2(
+        &mut self,
+        triggering_fault: FaultCode,
+        trigger: ReworkTriggerSpec,
+        allow_force_with_lease_rebase: bool,
+        escalation_enabled: bool,
+        rework_budget_v2: bool,
+    ) {
         let Some(pr_num) = self.resolve_pr_number(None) else {
             return;
         };
         let issue_num = self.resolve_issue_number(None);
 
-        let max_attempts = if escalation_enabled
-            && self.autonomy_mode == Some(AutonomyMode::AutonomousSquash)
-        {
-            MAX_AUTONOMOUS_REWORK_ATTEMPTS_PER_EPOCH
-        } else {
-            MAX_REWORK_ATTEMPTS_PER_EPOCH
-        };
+        let max_attempts = self.effective_defect_rework_cap(escalation_enabled, rework_budget_v2);
 
         if self.rework_attempts_in_epoch >= max_attempts {
             self.halted = true;
@@ -345,24 +378,73 @@ impl WorkItemWorkflow {
         });
     }
 
+    /// Schedule an optional `JudgementCallArbiter` polish `Rework` Run (`blocking_count == 0`)
+    /// under `rework-budget-v2`, charged exclusively to `polish_rework_attempts_in_epoch`
+    /// (capped at [`MAX_POLISH_REWORK_ATTEMPTS_PER_EPOCH`]) so optional polish never consumes
+    /// the defect rework budget (`rework_attempts_in_epoch`).
+    ///
+    /// Returns `true` if a polish rework was queued, or `false` if the polish budget is already
+    /// exhausted or no PR number is known.
+    pub(crate) fn try_wake_polish_rework(&mut self, findings: Vec<ReviewFinding>) -> bool {
+        let Some(pr_num) = self.resolve_pr_number(None) else {
+            return false;
+        };
+        if self.polish_rework_attempts_in_epoch >= MAX_POLISH_REWORK_ATTEMPTS_PER_EPOCH {
+            return false;
+        }
+        self.polish_rework_attempts_in_epoch =
+            self.polish_rework_attempts_in_epoch.saturating_add(1);
+        let issue_num = self.resolve_issue_number(None);
+        self.phase_label = "rework_queued".into();
+        self.pending_rework = Some(PendingRework {
+            pr_number: pr_num,
+            issue_number: issue_num,
+            trigger: ReworkTriggerSpec::AutomatedReviewBlocking { findings },
+            attempt_in_epoch: self.polish_rework_attempts_in_epoch,
+            max_attempts_in_epoch: MAX_POLISH_REWORK_ATTEMPTS_PER_EPOCH,
+            allow_force_with_lease_rebase: false,
+            rework_mode: tsf_policy::rework::ReworkMode::Incremental,
+        });
+        true
+    }
+
     /// Schedule a pre-merge base-conflict resolution `Rework` Run (`capped at 1 conflict-resolution
     /// Run per epoch`, `#33`, `#52` AC 3), halting at `PolicyStop:ReworkCapReached` when exhausted.
+    #[allow(dead_code)]
     pub(crate) fn try_wake_conflict_rework(&mut self, pr_num: u64, issue_num: Option<u64>) {
+        self.try_wake_conflict_rework_with_budget(pr_num, issue_num, false);
+    }
+
+    /// Schedule a pre-merge base-conflict resolution `Rework` Run. Under `rework_budget_v2 == true`,
+    /// conflict reworks are bounded strictly by `conflict_rework_attempts_in_epoch` and are NOT
+    /// blocked when `rework_attempts_in_epoch >= MAX_REWORK_ATTEMPTS_PER_EPOCH`.
+    pub(crate) fn try_wake_conflict_rework_with_budget(
+        &mut self,
+        pr_num: u64,
+        issue_num: Option<u64>,
+        rework_budget_v2: bool,
+    ) {
+        let blocked_by_defect_cap =
+            !rework_budget_v2 && self.rework_attempts_in_epoch >= MAX_REWORK_ATTEMPTS_PER_EPOCH;
         if self.conflict_rework_attempts_in_epoch >= MAX_CONFLICT_REWORK_PER_EPOCH
-            || self.rework_attempts_in_epoch >= MAX_REWORK_ATTEMPTS_PER_EPOCH
+            || blocked_by_defect_cap
         {
             self.halted = true;
             self.phase_label = "halted".into();
             self.last_fault_code = Some(FaultCode::ReworkCapReached);
             self.pending_rework = None;
+            let attempts = if rework_budget_v2 {
+                self.conflict_rework_attempts_in_epoch
+            } else {
+                self.conflict_rework_attempts_in_epoch
+                    .max(self.rework_attempts_in_epoch)
+            };
             self.pending_lifecycle_effects
                 .push(PendingLifecycleEffect::ReworkCapReached {
                     issue_number: issue_num.unwrap_or(pr_num),
                     pr_number: Some(pr_num),
                     triggering_fault: FaultCode::NeedsClarification,
-                    attempts: self
-                        .conflict_rework_attempts_in_epoch
-                        .max(self.rework_attempts_in_epoch),
+                    attempts,
                     max_attempts: MAX_CONFLICT_REWORK_PER_EPOCH,
                 });
         } else {
@@ -379,7 +461,8 @@ impl WorkItemWorkflow {
                 issue_number: issue_num,
                 trigger: ReworkTriggerSpec::BaseMergeConflict { rebase_allowed },
                 attempt_in_epoch: self.rework_attempts_in_epoch,
-                max_attempts_in_epoch: MAX_REWORK_ATTEMPTS_PER_EPOCH,
+                max_attempts_in_epoch: self
+                    .effective_defect_rework_cap(rework_budget_v2, rework_budget_v2),
                 allow_force_with_lease_rebase: rebase_allowed,
                 rework_mode: tsf_policy::rework::ReworkMode::Incremental,
             });
@@ -424,6 +507,25 @@ impl WorkItemWorkflow {
             })
     }
 
+    /// Returns `true` when draining `self.mailbox` will trigger a primary-repo base-conflict
+    /// rework (`pull_request` with `mergeable == Some(false)`), allowing callers to lazily gate
+    /// `ctx.patched("rework-budget-v2")` without emitting markers on unrelated mailbox drains.
+    pub(crate) fn mailbox_has_conflict_rework_signal(&self, rework_enabled: bool) -> bool {
+        rework_enabled
+            && self.kind.is_some_and(WorkItemKind::is_ticket_workitem)
+            && self.mailbox.iter().any(|sig| {
+                self.companion_source(sig).is_none()
+                    && sig.event_type == "pull_request"
+                    && matches!(
+                        sig.action.as_deref(),
+                        Some("opened" | "synchronize" | "reopened")
+                    )
+                    && sig.head_sha.is_some()
+                    && sig.mergeable == Some(false)
+            })
+    }
+
+    #[allow(dead_code)]
     pub(crate) fn process_mailbox_with_rework_opts(
         &mut self,
         checks_enabled: bool,
@@ -433,7 +535,7 @@ impl WorkItemWorkflow {
         provider_qualified_cancel: bool,
         companion_downstream_queues: bool,
     ) -> bool {
-        self.process_mailbox_with_rework_opts_v2(
+        self.process_mailbox_with_rework_opts_v3(
             checks_enabled,
             implement_enabled,
             rework_enabled,
@@ -441,10 +543,11 @@ impl WorkItemWorkflow {
             provider_qualified_cancel,
             companion_downstream_queues,
             false,
+            false,
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, dead_code)]
     pub(crate) fn process_mailbox_with_rework_opts_v2(
         &mut self,
         checks_enabled: bool,
@@ -454,6 +557,30 @@ impl WorkItemWorkflow {
         provider_qualified_cancel: bool,
         companion_downstream_queues: bool,
         dedupe_ready_burst_while_exploring: bool,
+    ) -> bool {
+        self.process_mailbox_with_rework_opts_v3(
+            checks_enabled,
+            implement_enabled,
+            rework_enabled,
+            active_run,
+            provider_qualified_cancel,
+            companion_downstream_queues,
+            dedupe_ready_burst_while_exploring,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn process_mailbox_with_rework_opts_v3(
+        &mut self,
+        checks_enabled: bool,
+        implement_enabled: bool,
+        rework_enabled: bool,
+        active_run: ActiveChildRun<'_>,
+        provider_qualified_cancel: bool,
+        companion_downstream_queues: bool,
+        dedupe_ready_burst_while_exploring: bool,
+        rework_budget_v2: bool,
     ) -> bool {
         let drained = std::mem::take(&mut self.mailbox);
         let mut cancel_active = false;
@@ -2149,7 +2276,11 @@ impl WorkItemWorkflow {
 
                             if let Some(pr_num) = self.resolve_pr_number(sig.pr_number) {
                                 let issue_num = self.resolve_issue_number(sig.issue_number);
-                                self.try_wake_conflict_rework(pr_num, issue_num);
+                                self.try_wake_conflict_rework_with_budget(
+                                    pr_num,
+                                    issue_num,
+                                    rework_budget_v2,
+                                );
                             }
                             continue;
                         }
@@ -2458,5 +2589,220 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn rework_budget_v2_polish_rework_does_not_consume_defect_rework_cap() {
+        let mut wf = WorkItemWorkflow {
+            workitem_id: "workitem/mikeacjones/temporal-sdk-blood/issue/14".into(),
+            kind: Some(WorkItemKind::Delivery),
+            last_issue_number: Some(14),
+            last_pr_number: Some(26),
+            autonomy_mode: Some(AutonomyMode::AutonomousSquash),
+            ..WorkItemWorkflow::default()
+        };
+
+        let sample_polish = vec![ReviewFinding {
+            path: "src/lib.blood".into(),
+            start_line: 42,
+            end_line: 42,
+            repo: "temporal-sdk-blood".into(),
+            message: "Optional style polish from judgement-call arbiter".into(),
+            suggestion: None,
+        }];
+
+        // Up to MAX_POLISH_REWORK_ATTEMPTS_PER_EPOCH (2) optional polish reworks succeed
+        // without ever incrementing `rework_attempts_in_epoch`.
+        for expected_polish in 1..=MAX_POLISH_REWORK_ATTEMPTS_PER_EPOCH {
+            assert!(wf.try_wake_polish_rework(sample_polish.clone()));
+            assert_eq!(wf.polish_rework_attempts_in_epoch, expected_polish);
+            assert_eq!(
+                wf.rework_attempts_in_epoch, 0,
+                "optional arbiter polish must never consume defect rework budget"
+            );
+            assert!(!wf.halted);
+            let prw = wf.pending_rework.take().expect("polish rework queued");
+            assert_eq!(prw.attempt_in_epoch, expected_polish);
+            assert_eq!(prw.max_attempts_in_epoch, MAX_POLISH_REWORK_ATTEMPTS_PER_EPOCH);
+        }
+
+        // Third polish request is cleanly capped without halting or charging defect budget.
+        assert!(!wf.try_wake_polish_rework(sample_polish));
+        assert!(!wf.halted);
+        assert_eq!(wf.rework_attempts_in_epoch, 0);
+        assert_eq!(
+            wf.polish_rework_attempts_in_epoch,
+            MAX_POLISH_REWORK_ATTEMPTS_PER_EPOCH
+        );
+
+        // Full 6-slot autonomous defect rework budget remains completely intact under v2!
+        let mk_defect = || ReworkTriggerSpec::AdversarialFailed {
+            stage: "stage2_cross_family_probe".into(),
+            summary: "real defect".into(),
+            failure_reasons: vec!["wire bug".into()],
+            excerpt: "failed".into(),
+            concurrent_review_findings: vec![],
+        };
+        for expected_attempt in 1..=MAX_AUTONOMOUS_REWORK_ATTEMPTS_PER_EPOCH_V2 {
+            wf.try_wake_automated_rework_v2(
+                FaultCode::AdversarialFailed,
+                mk_defect(),
+                false,
+                true,
+                true,
+            );
+            assert!(!wf.halted, "attempt {expected_attempt}/6 must not halt");
+            let prw = wf.pending_rework.take().expect("defect rework queued");
+            assert_eq!(prw.attempt_in_epoch, expected_attempt);
+            assert_eq!(
+                prw.max_attempts_in_epoch,
+                MAX_AUTONOMOUS_REWORK_ATTEMPTS_PER_EPOCH_V2
+            );
+        }
+        assert_eq!(
+            wf.rework_attempts_in_epoch,
+            MAX_AUTONOMOUS_REWORK_ATTEMPTS_PER_EPOCH_V2
+        );
+
+        // 7th defect rework halts cleanly on PolicyStop:ReworkCapReached (6/6).
+        wf.try_wake_automated_rework_v2(
+            FaultCode::AdversarialFailed,
+            mk_defect(),
+            false,
+            true,
+            true,
+        );
+        assert!(wf.halted);
+        assert_eq!(wf.last_fault_code, Some(FaultCode::ReworkCapReached));
+
+        // Epoch reset clears both defect and polish rework counters.
+        wf.reset_epoch();
+        assert_eq!(wf.rework_attempts_in_epoch, 0);
+        assert_eq!(wf.polish_rework_attempts_in_epoch, 0);
+        assert_eq!(wf.conflict_rework_attempts_in_epoch, 0);
+        assert!(!wf.halted);
+    }
+
+    #[test]
+    fn rework_budget_v2_conflict_rework_not_blocked_by_high_defect_rework_count() {
+        let mut wf = WorkItemWorkflow {
+            workitem_id: "workitem/mikeacjones/temporal-sdk-blood/issue/14".into(),
+            kind: Some(WorkItemKind::Delivery),
+            last_issue_number: Some(14),
+            last_pr_number: Some(26),
+            autonomy_mode: Some(AutonomyMode::AutonomousSquash),
+            rework_attempts_in_epoch: 4,
+            conflict_rework_attempts_in_epoch: 0,
+            ..WorkItemWorkflow::default()
+        };
+
+        // Unpatched replay path keeps exact legacy behavior (blocked when defect count >= 3).
+        wf.try_wake_conflict_rework_with_budget(26, Some(14), false);
+        assert!(
+            wf.halted,
+            "unpatched conflict rework must preserve legacy defect-cap check for replay"
+        );
+        assert_eq!(wf.last_fault_code, Some(FaultCode::ReworkCapReached));
+        assert_eq!(wf.conflict_rework_attempts_in_epoch, 0);
+
+        // Patched `rework-budget-v2` path allows conflict/rebase rework even when defect count is high.
+        wf.halted = false;
+        wf.last_fault_code = None;
+        wf.pending_lifecycle_effects.clear();
+        wf.try_wake_conflict_rework_with_budget(26, Some(14), true);
+        assert!(
+            !wf.halted,
+            "rework-budget-v2 conflict rework must NOT be blocked by rework_attempts_in_epoch"
+        );
+        assert_eq!(wf.conflict_rework_attempts_in_epoch, 1);
+        assert_eq!(wf.rework_attempts_in_epoch, 4);
+        assert!(matches!(
+            wf.pending_rework.as_ref().map(|p| &p.trigger),
+            Some(ReworkTriggerSpec::BaseMergeConflict {
+                rebase_allowed: true
+            })
+        ));
+
+        // Second conflict rework in the same epoch still obeys `MAX_CONFLICT_REWORK_PER_EPOCH`.
+        wf.pending_rework = None;
+        wf.try_wake_conflict_rework_with_budget(26, Some(14), true);
+        assert!(wf.halted);
+        assert_eq!(wf.last_fault_code, Some(FaultCode::ReworkCapReached));
+    }
+
+    #[test]
+    fn rework_budget_v2_mailbox_conflict_signal_succeeds_at_high_defect_count() {
+        let mut wf = WorkItemWorkflow {
+            workitem_id: "workitem/mikeacjones/temporal-sdk-blood/issue/14".into(),
+            primary_owner: "mikeacjones".into(),
+            primary_repo: "temporal-sdk-blood".into(),
+            kind: Some(WorkItemKind::Delivery),
+            last_issue_number: Some(14),
+            last_pr_number: Some(26),
+            active_head_sha: Some("sha-same".into()),
+            autonomy_mode: Some(AutonomyMode::AutonomousSquash),
+            rework_attempts_in_epoch: 5,
+            conflict_rework_attempts_in_epoch: 0,
+            ..WorkItemWorkflow::default()
+        };
+
+        assert!(!wf.mailbox_has_conflict_rework_signal(true));
+        wf.mailbox.push(WorkItemSignal {
+            delivery_id: "d-conflict".into(),
+            event_type: "pull_request".into(),
+            action: Some("synchronize".into()),
+            pr_number: Some(26),
+            issue_number: Some(14),
+            head_sha: Some("sha-same".into()),
+            mergeable: Some(false),
+            by_human: Some(false),
+            ..Default::default()
+        });
+        assert!(wf.mailbox_has_conflict_rework_signal(true));
+
+        let _ = wf.process_mailbox_with_rework_opts_v3(
+            true,
+            true,
+            true,
+            ActiveChildRun::None,
+            true,
+            true,
+            false,
+            true,
+        );
+        assert!(!wf.halted);
+        assert_eq!(wf.conflict_rework_attempts_in_epoch, 1);
+        assert_eq!(wf.rework_attempts_in_epoch, 5);
+        assert!(matches!(
+            wf.pending_rework.as_ref().map(|p| &p.trigger),
+            Some(ReworkTriggerSpec::BaseMergeConflict {
+                rebase_allowed: true
+            })
+        ));
+    }
+
+    #[test]
+    fn rework_budget_v2_unpatched_cap_and_carry_over_serialization_preserve_replay() {
+        let wf = WorkItemWorkflow {
+            autonomy_mode: Some(AutonomyMode::AutonomousSquash),
+            ..WorkItemWorkflow::default()
+        };
+        assert_eq!(wf.effective_defect_rework_cap(false, false), 3);
+        assert_eq!(wf.effective_defect_rework_cap(true, false), 4);
+        assert_eq!(wf.effective_defect_rework_cap(true, true), 6);
+
+        let conv = temporalio_common::data_converters::PayloadConverter::serde_json();
+        let carried = super::super::WorkItemCarryOverState::default();
+        let raw = temporalio_common::data_converters::RawValue::from_value(&carried, &conv);
+        let json = String::from_utf8(raw.payloads[0].data.clone()).expect("utf8 json");
+        assert!(
+            !json.contains("polish_rework_attempts_in_epoch"),
+            "zero polish_rework_attempts_in_epoch must be omitted for replay wire stability"
+        );
+        let mut legacy_payload = raw.payloads[0].clone();
+        legacy_payload.data = b"{}".to_vec();
+        let decoded: super::super::WorkItemCarryOverState =
+            temporalio_common::data_converters::RawValue::new(vec![legacy_payload]).to_value(&conv);
+        assert_eq!(decoded.polish_rework_attempts_in_epoch, 0);
     }
 }

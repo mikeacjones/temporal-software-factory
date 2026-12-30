@@ -4717,16 +4717,41 @@ impl LiveCheckEffectsPublisher {
             if let Some(cfg) = repo_cfg.filter(|c| c.self_healing.enabled) {
                 let now_ms = current_unix_ms();
                 let since_ms = now_ms.saturating_sub(cfg.self_healing.effective_window_ms());
-                let recent_failures = {
+                let mut recent_failures = {
                     let guard = self.ledger.lock().expect("poisoned RunsLedger mutex");
                     guard
                         .query_recent_project_failures(&input.project_id, since_ms, 100)
                         .unwrap_or_default()
                 };
+                // `RunsLedger::query_recent_project_failures` does not populate `failing_step`;
+                // hydrate the current run's failing step from `input` before cluster evaluation so
+                // `OpenCiRepairTicket` receives the exact step name (e.g. `governance`) instead of
+                // falling back to `"ci"`.
+                let current_run_ulid = input.run_id.to_string();
+                let current_failing_step = input
+                    .failing_step
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        input
+                            .step_results
+                            .iter()
+                            .find(|s| !s.passed)
+                            .map(|s| s.name.trim())
+                            .filter(|s| !s.is_empty())
+                    });
+                if let Some(step) = current_failing_step {
+                    for f in &mut recent_failures {
+                        if f.run_ulid == current_run_ulid && f.failing_step.is_none() {
+                            f.failing_step = Some(step.to_string());
+                        }
+                    }
+                }
                 let base_break = is_base_break.then(|| tsf_policy::self_healing::BaseBreakTrigger {
                     workitem_id: input.workitem_id.clone(),
                     base_sha: input.head_sha.clone(),
-                    failing_step: input.failing_step.clone(),
+                    failing_step: current_failing_step.map(str::to_string),
                     failure_sig_hash: input.failure_sig_hash.clone(),
                     summary: input.summary.clone(),
                 });
@@ -4825,23 +4850,94 @@ impl LiveCheckEffectsPublisher {
                                 ref failure_summary,
                                 allow_workflow_edit,
                             } => {
-                                let (title, body) =
-                                    tsf_policy::self_healing::render_self_heal_repair_issue(
-                                        &tsf_policy::self_healing::SelfHealRepairIssueInput {
-                                            repo_slug,
-                                            cluster_key: &cluster_key,
-                                            fault_code,
-                                            failing_step: failing_step.as_deref(),
-                                            failure_summary,
-                                            affected_workitems: &affected_workitems,
-                                            base_branch: &cfg.git.base_branch,
-                                            base_sha: &input.head_sha,
-                                            allow_workflow_edit,
-                                            ci_workflow_path: cfg
-                                                .governance
-                                                .effective_ci_parity_workflow_path(),
-                                        },
+                                let input_matches_cluster = is_base_break
+                                    || input
+                                        .fault_code
+                                        .and_then(|fc| {
+                                            tsf_policy::self_healing::compute_failure_cluster_key(
+                                                fc,
+                                                input.failure_sig_hash.as_deref(),
+                                                current_failing_step,
+                                            )
+                                        })
+                                        .as_deref()
+                                        == Some(cluster_key.as_str());
+
+                                let mut ledger_failing_step: Option<String> = None;
+                                let mut ledger_excerpt: Option<String> = None;
+                                let need_ledger_step = failing_step
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .is_none()
+                                    && !(input_matches_cluster && current_failing_step.is_some());
+                                let need_ledger_excerpt =
+                                    !(input_matches_cluster && !input.excerpt.trim().is_empty());
+                                if need_ledger_step || need_ledger_excerpt {
+                                    let fallback_run_ulid = recent_failures
+                                        .iter()
+                                        .find(|f| {
+                                            tsf_policy::self_healing::compute_failure_cluster_key(
+                                                f.fault_code,
+                                                f.failure_sig_hash.as_deref(),
+                                                f.failing_step.as_deref(),
+                                            )
+                                            .as_deref()
+                                                == Some(cluster_key.as_str())
+                                        })
+                                        .map(|f| f.run_ulid.as_str())
+                                        .unwrap_or(current_run_ulid.as_str());
+                                    let guard =
+                                        self.ledger.lock().expect("poisoned RunsLedger mutex");
+                                    if let Ok(Some(detail)) = guard.get_run(fallback_run_ulid) {
+                                        if need_ledger_excerpt {
+                                            ledger_excerpt = detail
+                                                .fts
+                                                .as_ref()
+                                                .map(|fts| fts.check_excerpt.trim().to_string())
+                                                .filter(|s| !s.is_empty());
+                                        }
+                                        if need_ledger_step {
+                                            ledger_failing_step = extract_failing_step_from_events(
+                                                &detail.events,
+                                            );
+                                        }
+                                    }
+                                }
+
+                                let (effective_failing_step, failing_step_labels) =
+                                    resolve_self_heal_failing_steps(
+                                        failing_step.as_deref(),
+                                        input,
+                                        input_matches_cluster,
+                                        ledger_failing_step.as_deref(),
                                     );
+                                let raw_excerpt = if input_matches_cluster
+                                    && !input.excerpt.trim().is_empty()
+                                {
+                                    Some(input.excerpt.as_str())
+                                } else {
+                                    ledger_excerpt.as_deref()
+                                };
+
+                                let (title, body) = render_self_heal_repair_issue_with_diagnostics(
+                                    &tsf_policy::self_healing::SelfHealRepairIssueInput {
+                                        repo_slug,
+                                        cluster_key: &cluster_key,
+                                        fault_code,
+                                        failing_step: effective_failing_step.as_deref(),
+                                        failure_summary,
+                                        affected_workitems: &affected_workitems,
+                                        base_branch: &cfg.git.base_branch,
+                                        base_sha: &input.head_sha,
+                                        allow_workflow_edit,
+                                        ci_workflow_path: cfg
+                                            .governance
+                                            .effective_ci_parity_workflow_path(),
+                                    },
+                                    &failing_step_labels,
+                                    raw_excerpt,
+                                );
                                 let mut repair_issue_number = None;
                                 if let Some(ref gh) = self.human_surface {
                                     let labels = vec![
@@ -6495,6 +6591,192 @@ fn truncate_head_preserving_summary(s: &str, max_bytes: usize) -> String {
     s[..end].to_string()
 }
 
+/// Maximum number of Unicode scalar characters included in a `tsf:self-heal` repair ticket's
+/// fenced failing-step diagnostic excerpt (Fix D).
+const SELF_HEAL_EXCERPT_MAX_CHARS: usize = 3_000;
+
+/// Clean and bound a failing check step's raw stderr/stdout diagnostic excerpt for embedding
+/// inside a Markdown ```` ```text ... ``` ```` code fence in a `tsf:self-heal` repair ticket.
+///
+/// Preserves both the leading summary header (e.g. `prepend_greppable_error_summary`) and the
+/// trailing stderr lines when truncation is required, and neutralizes embedded triple backticks
+/// so the code fence cannot be broken prematurely.
+fn bound_self_heal_diagnostic_excerpt(raw: &str, max_chars: usize) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || max_chars == 0 {
+        return None;
+    }
+    // Neutralize embedded triple backticks so the outer ```text fence stays intact.
+    let sanitized = trimmed.replace("```", "` ` `");
+    let total_chars = sanitized.chars().count();
+    if total_chars <= max_chars {
+        return Some(sanitized);
+    }
+
+    // Reserve room for the truncation marker and split the remaining budget evenly between head
+    // (greppable failure summary / command banner) and tail (most recent stderr lines).
+    let marker_probe = format!("\n... [truncated {total_chars} chars] ...\n");
+    let marker_reserve = marker_probe.chars().count();
+    if max_chars <= marker_reserve + 2 {
+        return Some(sanitized.chars().take(max_chars).collect());
+    }
+
+    let content_budget = max_chars - marker_reserve;
+    let head_budget = content_budget / 2;
+    let tail_budget = content_budget - head_budget;
+    let omitted = total_chars.saturating_sub(head_budget + tail_budget);
+    let marker = format!("\n... [truncated {omitted} chars] ...\n");
+
+    let head: String = sanitized.chars().take(head_budget).collect();
+    let tail: String = sanitized
+        .chars()
+        .skip(total_chars.saturating_sub(tail_budget))
+        .collect();
+    let combined = format!("{head}{marker}{tail}");
+    debug_assert!(combined.chars().count() <= max_chars);
+    Some(combined)
+}
+
+/// Extract a non-generic failing step name from persisted `RunsLedger` event rows
+/// (`check-failure@1` / `flake-sighting@1`).
+fn extract_failing_step_from_events(events: &[tsf_adapters::ledger::EventRow]) -> Option<String> {
+    for evt in events.iter().rev() {
+        let Ok(payload) = serde_json::from_str::<serde_json::Value>(&evt.payload_json) else {
+            continue;
+        };
+        if let Some(step) = payload
+            .get("failing_step")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(step.to_string());
+        }
+        if let Some(step) = payload
+            .get("step_name")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "tsf/check")
+        {
+            return Some(step.to_string());
+        }
+    }
+    None
+}
+
+/// Resolve the primary failing step name and formatted failing step label list for an automatic
+/// `tsf:self-heal` repair ticket, preferring explicit step metadata and falling back to
+/// `step_results` and `RunsLedger` events.
+fn resolve_self_heal_failing_steps(
+    action_failing_step: Option<&str>,
+    input: &PublishCheckEffectsInput,
+    input_matches_cluster: bool,
+    ledger_failing_step: Option<&str>,
+) -> (Option<String>, Vec<String>) {
+    let mut step_labels = Vec::new();
+    let mut seen_names = BTreeSet::new();
+    let mut first_failed_step_result: Option<String> = None;
+
+    if input_matches_cluster {
+        for step in &input.step_results {
+            if step.passed {
+                continue;
+            }
+            let name = step.name.trim();
+            if name.is_empty() {
+                continue;
+            }
+            if first_failed_step_result.is_none() {
+                first_failed_step_result = Some(name.to_string());
+            }
+            if seen_names.insert(name.to_string()) {
+                let label = match step.exit_code {
+                    Some(code) => format!("`{name}` (exit {code})"),
+                    None => format!("`{name}`"),
+                };
+                step_labels.push(label);
+            }
+        }
+    }
+
+    let primary_step = action_failing_step
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            if input_matches_cluster {
+                input
+                    .failing_step
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .or(first_failed_step_result)
+            } else {
+                None
+            }
+        })
+        .or_else(|| {
+            ledger_failing_step
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        });
+
+    if let Some(ref primary) = primary_step
+        && seen_names.insert(primary.clone())
+    {
+        step_labels.insert(0, format!("`{primary}`"));
+    }
+
+    (primary_step, step_labels)
+}
+
+/// Render a `tsf:self-heal` repair issue `(title, body)` enriched with the exact failing step
+/// name(s) and a bounded fenced ```` ```text ... ``` ```` diagnostic excerpt when available
+/// (Fix D). Gracefully omits the excerpt section when `raw_excerpt` is absent or blank.
+fn render_self_heal_repair_issue_with_diagnostics(
+    base_input: &tsf_policy::self_healing::SelfHealRepairIssueInput<'_>,
+    failing_step_labels: &[String],
+    raw_excerpt: Option<&str>,
+) -> (String, String) {
+    let (title, mut body) = tsf_policy::self_healing::render_self_heal_repair_issue(base_input);
+    let Some(bounded_excerpt) =
+        raw_excerpt.and_then(|raw| bound_self_heal_diagnostic_excerpt(raw, SELF_HEAL_EXCERPT_MAX_CHARS))
+    else {
+        return (title, body);
+    };
+
+    let steps_line = if !failing_step_labels.is_empty() {
+        failing_step_labels.join(", ")
+    } else {
+        let fallback = base_input
+            .failing_step
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("ci");
+        format!("`{fallback}`")
+    };
+
+    let excerpt_section = format!(
+        "\n### Failing Step Output Excerpt\n\
+         Failing step(s): {steps_line}\n\n\
+         ```text\n\
+         {bounded_excerpt}\n\
+         ```\n"
+    );
+
+    if let Some(idx) = body.find("\n### Quarantined / Affected WorkItems") {
+        body.insert_str(idx, &excerpt_section);
+    } else if let Some(idx) = body.find("<!-- tsf-verification-contract:") {
+        body.insert_str(idx, &format!("{excerpt_section}\n"));
+    } else {
+        body.push_str(&excerpt_section);
+    }
+
+    (title, body)
+}
+
 pub fn list_mirror_changed_paths(
     mirror_dir: &Path,
     base_sha: &str,
@@ -7887,5 +8169,467 @@ desktop_notifications = false
         assert_eq!(after.fault_code.as_deref(), Some("Flake"));
         assert_eq!(after.failure_sig_hash.as_deref(), Some("sig-abc"));
         assert_eq!(after.duration_ms, Some(12_345));
+    }
+
+    #[test]
+    fn self_heal_ticket_includes_failing_step_and_bounded_excerpt_for_check_failed_and_base_broken()
+    {
+        use super::{
+            SELF_HEAL_EXCERPT_MAX_CHARS, bound_self_heal_diagnostic_excerpt,
+            render_self_heal_repair_issue_with_diagnostics,
+        };
+        use tsf_policy::contract::parse_verification_contract;
+        use tsf_policy::fault::FaultCode;
+        use tsf_policy::self_healing::SelfHealRepairIssueInput;
+
+        // 1. CheckFailed (step=governance, THIRD_PARTY_NOTICES.md SPDX errors).
+        let gov_stderr = "=== TSF CHECK FAILURE SUMMARY ===\n\
+                          step=governance exit_code=1\n\
+                          governance: THIRD_PARTY_NOTICES.md missing SPDX-License-Identifier for `sdk-core` (expected MIT OR Apache-2.0)";
+        let (title, body) = render_self_heal_repair_issue_with_diagnostics(
+            &SelfHealRepairIssueInput {
+                repo_slug: "mikeacjones/temporal-sdk-blood",
+                cluster_key: "CheckFailed:deadbeef12345678",
+                fault_code: FaultCode::CheckFailed,
+                failing_step: Some("governance"),
+                failure_summary: "Reproducible failure on `abcd1234` survived all 6 triage gates.",
+                affected_workitems: &[
+                    "workitem/mikeacjones/temporal-sdk-blood/issue/20".into(),
+                    "workitem/mikeacjones/temporal-sdk-blood/issue/24".into(),
+                ],
+                base_branch: "main",
+                base_sha: "abcd1234567890ef",
+                allow_workflow_edit: false,
+                ci_workflow_path: ".github/workflows/ci.yml",
+            },
+            &["`governance` (exit 1)".into()],
+            Some(gov_stderr),
+        );
+        assert_eq!(
+            title,
+            "fix(ci): self-heal systemic CheckFailed failure in `governance`"
+        );
+        assert!(body.contains("### Failing Step\n`governance`"));
+        assert!(body.contains("### Failing Step Output Excerpt"));
+        assert!(body.contains("Failing step(s): `governance` (exit 1)"));
+        assert!(body.contains("```text\n"));
+        assert!(body.contains("THIRD_PARTY_NOTICES.md missing SPDX-License-Identifier"));
+        assert!(
+            parse_verification_contract(&body)
+                .expect("contract marker must parse cleanly")
+                .is_some(),
+            "verification contract marker must remain intact after inserting excerpt section"
+        );
+
+        // 2. BaseBranchBroken (step=test-release-guard).
+        let release_guard_stderr =
+            "error[E0308]: mismatched types in release_guard.blood:42\nexpected i64, found str";
+        let (bb_title, bb_body) = render_self_heal_repair_issue_with_diagnostics(
+            &SelfHealRepairIssueInput {
+                repo_slug: "mikeacjones/temporal-sdk-blood",
+                cluster_key: "BaseBranchBroken:feedface00112233",
+                fault_code: FaultCode::BaseBranchBroken,
+                failing_step: Some("test-release-guard"),
+                failure_summary: "Post-merge base check failed on main",
+                affected_workitems: &["workitem/mikeacjones/temporal-sdk-blood/issue/29".into()],
+                base_branch: "main",
+                base_sha: "feedface00112233",
+                allow_workflow_edit: false,
+                ci_workflow_path: ".github/workflows/ci.yml",
+            },
+            &["`test-release-guard` (exit 101)".into()],
+            Some(release_guard_stderr),
+        );
+        assert_eq!(
+            bb_title,
+            "fix(ci): self-heal systemic BaseBranchBroken failure in `test-release-guard`"
+        );
+        assert!(bb_body.contains("### Failing Step\n`test-release-guard`"));
+        assert!(bb_body.contains("Failing step(s): `test-release-guard` (exit 101)"));
+        assert!(bb_body.contains("```text\n"));
+        assert!(bb_body.contains("mismatched types in release_guard.blood:42"));
+
+        // 3. Empty / whitespace-only excerpt gracefully omits the excerpt section.
+        let (_, empty_body) = render_self_heal_repair_issue_with_diagnostics(
+            &SelfHealRepairIssueInput {
+                repo_slug: "mikeacjones/temporal-sdk-blood",
+                cluster_key: "BaseBranchBroken:11223344",
+                fault_code: FaultCode::BaseBranchBroken,
+                failing_step: Some("test-release-guard"),
+                failure_summary: "Post-merge base check failed on main",
+                affected_workitems: &[],
+                base_branch: "main",
+                base_sha: "112233445566",
+                allow_workflow_edit: false,
+                ci_workflow_path: ".github/workflows/ci.yml",
+            },
+            &["`test-release-guard`".into()],
+            Some("   \n\t  "),
+        );
+        assert!(!empty_body.contains("### Failing Step Output Excerpt"));
+        assert!(!empty_body.contains("```text"));
+
+        // 4. Oversized excerpt is bounded <= 3_000 chars, preserves head & tail, and neutralizes ```.
+        let huge = format!(
+            "HEADER_START_SPDX_ERROR\n{}\n```nested```\n{}\nTAIL_END_ASSERTION_FAIL",
+            "A".repeat(2_500),
+            "B".repeat(2_500),
+        );
+        let bounded = bound_self_heal_diagnostic_excerpt(&huge, SELF_HEAL_EXCERPT_MAX_CHARS)
+            .expect("non-empty excerpt");
+        assert!(
+            bounded.chars().count() <= SELF_HEAL_EXCERPT_MAX_CHARS,
+            "bounded excerpt exceeded limit: {}",
+            bounded.chars().count()
+        );
+        assert!(bounded.contains("HEADER_START_SPDX_ERROR"));
+        assert!(bounded.contains("TAIL_END_ASSERTION_FAIL"));
+        assert!(bounded.contains("... [truncated "));
+        assert!(!bounded.contains("```"));
+    }
+
+    #[tokio::test]
+    async fn live_check_effects_publisher_self_heal_tickets_wire_step_and_excerpt_for_check_failed_and_base_broken()
+    {
+        use crate::check::{CheckEffectsPublisher, LiveCheckEffectsPublisher};
+        use tsf_adapters::github::{GitHubError, HumanSurface, OpsIssueSummary};
+        use tsf_adapters::github_subissues::SubIssueSummary;
+        use tsf_adapters::ledger::RunsLedger;
+        use tsf_policy::config::RunnerPool;
+        use tsf_policy::fault::{CheckRunConclusion, FaultCode};
+        use tsf_policy::id::RunId;
+        use tsf_workflows::activities::{
+            CheckStepResult, CiHealthKind, PublishCheckEffectsInput,
+        };
+
+        #[derive(Default)]
+        struct RecordingHumanSurface {
+            created_tickets: Mutex<Vec<(String, String, Vec<String>)>>,
+        }
+
+        impl HumanSurface for RecordingHumanSurface {
+            fn list_open_ops_issues<'a>(
+                &'a self,
+                _owner: &'a str,
+                _repo: &'a str,
+                _label: &'a str,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<Output = Result<Vec<OpsIssueSummary>, GitHubError>>
+                        + Send
+                        + 'a,
+                >,
+            > {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+
+            fn create_issue<'a>(
+                &'a self,
+                _owner: &'a str,
+                _repo: &'a str,
+                _title: &'a str,
+                _body: &'a str,
+                _labels: &'a [String],
+            ) -> std::pin::Pin<
+                Box<dyn std::future::Future<Output = Result<u64, GitHubError>> + Send + 'a>,
+            > {
+                Box::pin(async { Ok(1) })
+            }
+
+            fn create_issue_comment<'a>(
+                &'a self,
+                _owner: &'a str,
+                _repo: &'a str,
+                _issue_number: u64,
+                _body: &'a str,
+            ) -> std::pin::Pin<
+                Box<dyn std::future::Future<Output = Result<(), GitHubError>> + Send + 'a>,
+            > {
+                Box::pin(async { Ok(()) })
+            }
+
+            fn create_sub_issue_ticket<'a>(
+                &'a self,
+                _owner: &'a str,
+                _repo: &'a str,
+                title: &'a str,
+                body: &'a str,
+                labels: &'a [String],
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<Output = Result<SubIssueSummary, GitHubError>>
+                        + Send
+                        + 'a,
+                >,
+            > {
+                let mut guard = self.created_tickets.lock().unwrap();
+                let number = 100 + guard.len() as u64;
+                let title_owned = title.to_string();
+                let body_owned = body.to_string();
+                let labels_owned = labels.to_vec();
+                guard.push((
+                    title_owned.clone(),
+                    body_owned.clone(),
+                    labels_owned.clone(),
+                ));
+                Box::pin(async move {
+                    Ok(SubIssueSummary {
+                        id: 10_000 + number,
+                        number,
+                        title: title_owned,
+                        body: body_owned,
+                        state: "open".into(),
+                        labels: labels_owned,
+                    })
+                })
+            }
+        }
+
+        let init_repo_with_self_heal = |state_dir: &std::path::Path, repo: &str| {
+            let seed = state_dir.join(format!("seed-{repo}"));
+            std::fs::create_dir_all(&seed).unwrap();
+            let tsf_toml = r#"version = 2
+[runner]
+os = "linux"
+arch = "arm64"
+resources = "standard"
+timeout_minutes = 15
+
+[git]
+base_branch = "main"
+
+[self_healing]
+enabled = true
+cluster_threshold = 2
+auto_open_repair_ticket = true
+
+[[checks]]
+name = "test-release-guard"
+tier = "hermetic"
+cmd = "true"
+"#;
+            assert!(
+                tsf_policy::config::RepoConfig::from_toml_str(tsf_toml).is_ok(),
+                "test .tsf.toml must parse cleanly"
+            );
+            std::fs::write(seed.join(".tsf.toml"), tsf_toml).unwrap();
+            for args in [
+                vec!["init", "-b", "main"],
+                vec!["config", "user.name", "Test"],
+                vec!["config", "user.email", "test@example.com"],
+                vec!["config", "commit.gpgsign", "false"],
+                vec!["add", ".tsf.toml"],
+                vec!["commit", "-m", "init"],
+            ] {
+                let status = std::process::Command::new("git")
+                    .current_dir(&seed)
+                    .args(&args)
+                    .status()
+                    .unwrap();
+                assert!(status.success(), "git {args:?} failed");
+            }
+            let mirror = BareMirrorStore::in_state_dir(state_dir)
+                .repo_mirror_path("acme", repo)
+                .unwrap();
+            std::fs::create_dir_all(mirror.parent().unwrap()).unwrap();
+            let status = std::process::Command::new("git")
+                .args([
+                    "clone",
+                    "--bare",
+                    seed.to_str().unwrap(),
+                    mirror.to_str().unwrap(),
+                ])
+                .status()
+                .unwrap();
+            assert!(status.success(), "git clone --bare failed");
+        };
+
+        let make_input = |run_seq: u128,
+                          project_id: &str,
+                          repo: &str,
+                          workitem_id: &str,
+                          is_base_check: bool,
+                          fault_code: FaultCode,
+                          failing_step: Option<&str>,
+                          sig: &str,
+                          summary: &str,
+                          excerpt: &str,
+                          step_results: Vec<CheckStepResult>| {
+            let now_ms = tsf_adapters::time::current_unix_ms();
+            PublishCheckEffectsInput {
+                run_id: RunId::from_parts(now_ms as u64, run_seq),
+                workitem_id: workitem_id.into(),
+                project_id: project_id.into(),
+                owner: "acme".into(),
+                repo: repo.into(),
+                git_host: None,
+                pr_number: Some(run_seq as u64),
+                issue_number: Some(run_seq as u64),
+                head_sha: format!("deadbeef{run_seq:08}"),
+                base_sha: Some("0000111122223333".into()),
+                epoch_id: 1,
+                pool: RunnerPool::LinuxStandard,
+                check_config_sha: "cfg-sha-1".into(),
+                is_base_check,
+                publish_github_check: false,
+                conclusion: CheckRunConclusion::Failure,
+                ci_health_kind: CiHealthKind::Fail,
+                fault_code: Some(fault_code),
+                failing_step: failing_step.map(str::to_string),
+                failure_sig_hash: Some(sig.into()),
+                title: "tsf/check failed".into(),
+                summary: summary.into(),
+                excerpt: excerpt.into(),
+                duration_ms: 500,
+                started_at_ms: now_ms - 500,
+                finished_at_ms: now_ms,
+                pinned_status_message: None,
+                loud_escalation_message: None,
+                add_labels: Vec::new(),
+                trigger_global_ops: false,
+                step_results,
+                verified_companions: Vec::new(),
+            }
+        };
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state_dir = tmp.path().join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        init_repo_with_self_heal(&state_dir, "sdk-check");
+        init_repo_with_self_heal(&state_dir, "sdk-base");
+        init_repo_with_self_heal(&state_dir, "sdk-empty");
+
+        let ledger = Arc::new(Mutex::new(
+            RunsLedger::open(state_dir.join("runs-ledger.db")).unwrap(),
+        ));
+        let gh = Arc::new(RecordingHumanSurface::default());
+        let publisher = LiveCheckEffectsPublisher::new(Arc::clone(&ledger), None, None)
+            .with_state_dir(state_dir.clone())
+            .with_human_surface(Arc::clone(&gh) as Arc<dyn HumanSurface>);
+
+        // Case 1: Cross-ticket `CheckFailed` cluster (step=governance, 2 distinct workitems).
+        // Even though `RunsLedger::query_recent_project_failures` returns `failing_step: None`,
+        // the auto-filed self-heal ticket must name `governance` and include the SPDX stderr excerpt!
+        let gov_excerpt = "=== TSF CHECK FAILURE SUMMARY ===\n\
+                           step=governance exit_code=1\n\
+                           THIRD_PARTY_NOTICES.md: invalid SPDX token 'Apache 2.0' (expected 'Apache-2.0')";
+        publisher
+            .publish_check_effects(make_input(
+                1,
+                "sdk-check",
+                "sdk-check",
+                "workitem/acme/sdk-check/issue/20",
+                false,
+                FaultCode::CheckFailed,
+                Some("governance"),
+                "sig-governance-spdx-001",
+                "Reproducible failure on `deadbeef` survived all 6 triage gates.",
+                gov_excerpt,
+                Vec::new(),
+            ))
+            .await
+            .unwrap();
+        assert!(gh.created_tickets.lock().unwrap().is_empty());
+
+        publisher
+            .publish_check_effects(make_input(
+                2,
+                "sdk-check",
+                "sdk-check",
+                "workitem/acme/sdk-check/issue/21",
+                false,
+                FaultCode::CheckFailed,
+                Some("governance"),
+                "sig-governance-spdx-001",
+                "Reproducible failure on `deadbeef` survived all 6 triage gates.",
+                gov_excerpt,
+                Vec::new(),
+            ))
+            .await
+            .unwrap();
+
+        {
+            let tickets = gh.created_tickets.lock().unwrap();
+            assert_eq!(tickets.len(), 1);
+            let (title, body, labels) = &tickets[0];
+            assert_eq!(
+                title,
+                "fix(ci): self-heal systemic CheckFailed failure in `governance`"
+            );
+            assert!(labels.iter().any(|l| l == "tsf:self-heal"));
+            assert!(body.contains("### Failing Step\n`governance`"));
+            assert!(body.contains("### Failing Step Output Excerpt"));
+            assert!(body.contains("```text\n"));
+            assert!(body.contains("THIRD_PARTY_NOTICES.md: invalid SPDX token 'Apache 2.0'"));
+        }
+
+        // Case 2: Immediate `BaseBranchBroken` (`step=test-release-guard`) includes failing step
+        // name, exit code from `step_results`, and raw stderr excerpt.
+        let guard_excerpt = "FAIL test-release-guard: version tag mismatch 0.2.0 != 0.3.0";
+        publisher
+            .publish_check_effects(make_input(
+                3,
+                "sdk-base",
+                "sdk-base",
+                "workitem/acme/sdk-base/issue/30",
+                true,
+                FaultCode::BaseBranchBroken,
+                Some("test-release-guard"),
+                "sig-release-guard-002",
+                "Post-merge base check failed on main",
+                guard_excerpt,
+                vec![CheckStepResult {
+                    name: "test-release-guard".into(),
+                    passed: false,
+                    exit_code: Some(2),
+                    duration_ms: 420,
+                }],
+            ))
+            .await
+            .unwrap();
+
+        {
+            let tickets = gh.created_tickets.lock().unwrap();
+            assert_eq!(tickets.len(), 2);
+            let (title, body, _) = &tickets[1];
+            assert_eq!(
+                title,
+                "fix(ci): self-heal systemic BaseBranchBroken failure in `test-release-guard`"
+            );
+            assert!(body.contains("### Failing Step\n`test-release-guard`"));
+            assert!(body.contains("Failing step(s): `test-release-guard` (exit 2)"));
+            assert!(body.contains("```text\n"));
+            assert!(body.contains("FAIL test-release-guard: version tag mismatch 0.2.0 != 0.3.0"));
+        }
+
+        // Case 3: Empty excerpt gracefully falls back without emitting an empty ```text block.
+        publisher
+            .publish_check_effects(make_input(
+                4,
+                "sdk-empty",
+                "sdk-empty",
+                "workitem/acme/sdk-empty/issue/40",
+                true,
+                FaultCode::BaseBranchBroken,
+                Some("test-release-guard"),
+                "sig-empty-003",
+                "Post-merge base check failed on main without captured stderr",
+                "",
+                Vec::new(),
+            ))
+            .await
+            .unwrap();
+
+        {
+            let tickets = gh.created_tickets.lock().unwrap();
+            assert_eq!(tickets.len(), 3);
+            let (title, body, _) = &tickets[2];
+            assert_eq!(
+                title,
+                "fix(ci): self-heal systemic BaseBranchBroken failure in `test-release-guard`"
+            );
+            assert!(!body.contains("### Failing Step Output Excerpt"));
+            assert!(!body.contains("```text"));
+        }
     }
 }

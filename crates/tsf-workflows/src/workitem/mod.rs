@@ -101,6 +101,26 @@ pub const MAX_REWORK_ATTEMPTS_PER_EPOCH: u8 = 3;
 /// escalation pass (`[models].rework_escalation`, ADR-0027) before halting.
 pub const MAX_AUTONOMOUS_REWORK_ATTEMPTS_PER_EPOCH: u8 = 4;
 
+/// Raised defect rework cap under `AutonomyMode::AutonomousSquash` gated by
+/// [`REWORK_BUDGET_V2_PATCH`] (`"rework-budget-v2"`).
+pub const MAX_AUTONOMOUS_REWORK_ATTEMPTS_PER_EPOCH_V2: u8 = 6;
+
+/// Maximum optional `JudgementCallArbiter` polish rework attempts permitted in a single
+/// epoch under [`REWORK_BUDGET_V2_PATCH`] (tracked separately from defect rework budget).
+pub const MAX_POLISH_REWORK_ATTEMPTS_PER_EPOCH: u8 = 2;
+
+/// ADR-0008 replay patch ID gating rework budget accounting v2:
+/// - Optional `JudgementCallArbiter` polish reworks (`blocking_count == 0`) are tracked in
+///   `polish_rework_attempts_in_epoch` (max 2) instead of consuming `rework_attempts_in_epoch`,
+/// - Conflict/rebase-only reworks check only `conflict_rework_attempts_in_epoch` (never blocked
+///   by `rework_attempts_in_epoch`),
+/// - Raises the `autonomous_squash` defect rework cap from `4` to `6`.
+pub const REWORK_BUDGET_V2_PATCH: &str = "rework-budget-v2";
+
+const fn is_zero_u8(v: &u8) -> bool {
+    *v == 0
+}
+
 /// ADR-0008 replay patch ID gating ADR-0027 autonomous Stage-2 convergence:
 /// - Suppresses pre-brake `Simplify` while a PR is actively in rework or recovering from Stage-2,
 /// - Promotes thrashing / final-attempt reworks to `RoutingTier::Heavy` (`[models].rework_escalation`),
@@ -560,6 +580,8 @@ pub struct WorkItemCarryOverState {
     pub completed_simplify_runs: u64,
     #[serde(default)]
     pub arbiter_reworks_in_epoch: u8,
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
+    pub polish_rework_attempts_in_epoch: u8,
     #[serde(default)]
     pub last_green_check_sha: Option<String>,
     #[serde(default)]
@@ -823,6 +845,8 @@ pub struct WorkItemWorkflowSnapshot {
     pub completed_simplify_runs: u64,
     #[serde(default)]
     pub arbiter_reworks_in_epoch: u8,
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
+    pub polish_rework_attempts_in_epoch: u8,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1306,6 +1330,7 @@ pub struct WorkItemWorkflow {
     pub(crate) completed_simplify_runs: u64,
     // Judgement-call arbiter polish-rework cap (#99) and green-check skip cache (#98)
     pub(crate) arbiter_reworks_in_epoch: u8,
+    pub(crate) polish_rework_attempts_in_epoch: u8,
     pub(crate) last_green_check_sha: Option<String>,
     pub(crate) last_green_check_contract_sha256: Option<String>,
     // Track 2: Per-PR [[perf_guards]] & shared Optimize/Simplify polish slot (Spec §3.3, §3.4)
@@ -1459,6 +1484,7 @@ impl WorkItemWorkflow {
         self.simplified_keys = carried.simplified_keys;
         self.completed_simplify_runs = carried.completed_simplify_runs;
         self.arbiter_reworks_in_epoch = carried.arbiter_reworks_in_epoch;
+        self.polish_rework_attempts_in_epoch = carried.polish_rework_attempts_in_epoch;
         self.last_green_check_sha = carried.last_green_check_sha;
         self.last_green_check_contract_sha256 = carried.last_green_check_contract_sha256;
         self.polish_attempted_this_epoch = carried.polish_attempted_this_epoch;
@@ -1587,6 +1613,7 @@ impl WorkItemWorkflow {
             simplified_keys: self.simplified_keys.clone(),
             completed_simplify_runs: self.completed_simplify_runs,
             arbiter_reworks_in_epoch: self.arbiter_reworks_in_epoch,
+            polish_rework_attempts_in_epoch: self.polish_rework_attempts_in_epoch,
             last_green_check_sha: self.last_green_check_sha.clone(),
             last_green_check_contract_sha256: self.last_green_check_contract_sha256.clone(),
             polish_attempted_this_epoch: self.polish_attempted_this_epoch,
@@ -2148,6 +2175,7 @@ impl WorkItemWorkflow {
             simplify_passes_this_epoch: self.simplify_passes_this_epoch,
             completed_simplify_runs: self.completed_simplify_runs,
             arbiter_reworks_in_epoch: self.arbiter_reworks_in_epoch,
+            polish_rework_attempts_in_epoch: self.polish_rework_attempts_in_epoch,
         }
     }
 }
@@ -2317,15 +2345,20 @@ impl WorkItemWorkflow {
             let mailbox_companion_queues =
                 ctx.state(|s| s.mailbox_needs_companion_downstream_queues())
                     && ctx.patched(P4H_COMPANION_DOWNSTREAM_QUEUES_PATCH);
+            let mailbox_rework_budget_v2 =
+                ctx.state(|s| s.mailbox_has_conflict_rework_signal(rework_enabled))
+                    && ctx.patched(REWORK_BUDGET_V2_PATCH);
             let epoch_before_mailbox = ctx.state(|s| s.epoch_id);
             ctx.state_mut(|s| {
-                s.process_mailbox_with_rework_opts(
+                s.process_mailbox_with_rework_opts_v3(
                     checks_enabled,
                     implement_enabled,
                     rework_enabled,
                     ActiveChildRun::None,
                     true,
                     mailbox_companion_queues,
+                    false,
+                    mailbox_rework_budget_v2,
                 );
             });
             // Fix #62b: When a mailbox trigger starts a new epoch (e.g. `/tsf retry` or a fresh
@@ -2818,8 +2851,9 @@ impl WorkItemWorkflow {
                         if let Some(failed) = check_failed_rework_candidate {
                             let escalation_enabled =
                                 ctx.patched(FIX_REWORK_ESCALATION_CONVERGENCE_PATCH);
+                            let rework_budget_v2 = ctx.patched(REWORK_BUDGET_V2_PATCH);
                             ctx.state_mut(|s| {
-                                s.try_wake_automated_rework_with_escalation(
+                                s.try_wake_automated_rework_v2(
                                     FaultCode::CheckFailed,
                                     ReworkTriggerSpec::CheckFailed {
                                         check_run_id: failed.check_run_id,
@@ -2829,6 +2863,7 @@ impl WorkItemWorkflow {
                                     },
                                     false,
                                     escalation_enabled,
+                                    rework_budget_v2,
                                 );
                             });
                         }
@@ -3334,14 +3369,19 @@ impl WorkItemWorkflow {
                         let quota_companion_queues =
                             ctx.state(|s| s.mailbox_needs_companion_downstream_queues())
                                 && ctx.patched(P4H_COMPANION_DOWNSTREAM_QUEUES_PATCH);
+                        let quota_rework_budget_v2 =
+                            ctx.state(|s| s.mailbox_has_conflict_rework_signal(rework_enabled))
+                                && ctx.patched(REWORK_BUDGET_V2_PATCH);
                         ctx.state_mut(|s| {
-                            s.process_mailbox_with_rework_opts(
+                            s.process_mailbox_with_rework_opts_v3(
                                 checks_enabled,
                                 implement_enabled,
                                 rework_enabled,
                                 ActiveChildRun::None,
                                 true,
                                 quota_companion_queues,
+                                false,
+                                quota_rework_budget_v2,
                             );
                         });
                         if ctx.state(|s| s.closed) {

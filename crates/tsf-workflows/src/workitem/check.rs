@@ -333,8 +333,11 @@ async fn execute_child_check_run(
             RaceOutcome::Second(_) => {
                 let companion_queues = ctx.state(|s| s.mailbox_needs_companion_downstream_queues())
                     && ctx.patched(super::P4H_COMPANION_DOWNSTREAM_QUEUES_PATCH);
+                let rework_budget_v2 = ctx
+                    .state(|s| s.mailbox_has_conflict_rework_signal(input.enable_rework_execution))
+                    && ctx.patched(super::REWORK_BUDGET_V2_PATCH);
                 let should_cancel = ctx.state_mut(|s| {
-                    s.process_mailbox_with_rework_opts(
+                    s.process_mailbox_with_rework_opts_v3(
                         true,
                         input.enable_implement_execution,
                         input.enable_rework_execution,
@@ -346,6 +349,8 @@ async fn execute_child_check_run(
                         },
                         true,
                         companion_queues,
+                        false,
+                        rework_budget_v2,
                     )
                 });
                 if should_cancel {

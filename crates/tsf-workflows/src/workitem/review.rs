@@ -2652,6 +2652,13 @@ async fn finish_automated_review_run_inner(
                     && ctx.patched("fix-autonomous-wayfinder-docs-pr-merge-v1");
                 let rework_escalation_patch = (!is_clean || arbiter_rework_findings.is_some())
                     && ctx.patched(super::FIX_REWORK_ESCALATION_CONVERGENCE_PATCH);
+                let rework_budget_v2 = (!is_clean
+                    || arbiter_rework_findings.is_some()
+                    || (handoff_to_human_review
+                        && !p4i_external_ci_gate
+                        && handoff_merge_conflict
+                        && !is_companion))
+                    && ctx.patched(super::REWORK_BUDGET_V2_PATCH);
 
                 ctx.state_mut(|s| {
                     s.consecutive_runner_faults = 0;
@@ -2673,19 +2680,32 @@ async fn finish_automated_review_run_inner(
 
                     if let Some(rework_findings) = arbiter_rework_findings {
                         s.arbiter_reworks_in_epoch = s.arbiter_reworks_in_epoch.saturating_add(1);
-                        s.last_review_findings = rework_findings.clone();
-                        s.phase_label = "review_changes_requested".into();
-                        s.last_fault_code = Some(FaultCode::ReviewChangesRequested);
-                        s.stall_deadline_ms = None;
-                        s.try_wake_automated_rework_with_escalation(
-                            FaultCode::ReviewChangesRequested,
-                            ReworkTriggerSpec::AutomatedReviewBlocking {
-                                findings: rework_findings,
-                            },
-                            false,
-                            rework_escalation_patch,
-                        );
-                        return;
+                        if rework_budget_v2 {
+                            // `JudgementCallArbiter` only runs when `verdict.blocking.is_empty()`
+                            // (`blocking_count == 0`): charge optional polish reworks against
+                            // `polish_rework_attempts_in_epoch` (max 2) so they never consume the
+                            // defect rework cap (`rework_attempts_in_epoch`).
+                            if s.try_wake_polish_rework(rework_findings.clone()) {
+                                s.last_review_findings = rework_findings;
+                                s.last_fault_code = Some(FaultCode::ReviewChangesRequested);
+                                s.stall_deadline_ms = None;
+                                return;
+                            }
+                        } else {
+                            s.last_review_findings = rework_findings.clone();
+                            s.phase_label = "review_changes_requested".into();
+                            s.last_fault_code = Some(FaultCode::ReviewChangesRequested);
+                            s.stall_deadline_ms = None;
+                            s.try_wake_automated_rework_with_escalation(
+                                FaultCode::ReviewChangesRequested,
+                                ReworkTriggerSpec::AutomatedReviewBlocking {
+                                    findings: rework_findings,
+                                },
+                                false,
+                                rework_escalation_patch,
+                            );
+                            return;
+                        }
                     }
 
                     match input.kind {
@@ -2783,7 +2803,11 @@ async fn finish_automated_review_run_inner(
                                         let target_issue = pending
                                             .issue_number
                                             .or_else(|| s.resolve_issue_number(None));
-                                        s.try_wake_conflict_rework(context.pr_number, target_issue);
+                                        s.try_wake_conflict_rework_with_budget(
+                                            context.pr_number,
+                                            target_issue,
+                                            rework_budget_v2,
+                                        );
                                         s.phase_label = "merge_conflict".into();
                                         s.stall_deadline_ms = None;
                                     } else {
@@ -2863,13 +2887,14 @@ async fn finish_automated_review_run_inner(
                                 s.last_fault_code = Some(FaultCode::ReviewChangesRequested);
                                 s.stall_deadline_ms = None;
                                 if input.enable_rework_execution && !s.paused {
-                                    s.try_wake_automated_rework_with_escalation(
+                                    s.try_wake_automated_rework_v2(
                                         FaultCode::ReviewChangesRequested,
                                         ReworkTriggerSpec::AutomatedReviewBlocking {
                                             findings: blocking_findings,
                                         },
                                         false,
                                         rework_escalation_patch,
+                                        rework_budget_v2,
                                     );
                                 }
                             }
@@ -3059,6 +3084,8 @@ async fn finish_automated_review_run_inner(
 
         let p4h_companion_downstream_queues =
             ctx.patched(super::P4H_COMPANION_DOWNSTREAM_QUEUES_PATCH);
+        let rework_budget_v2 = matches!(input.kind, WorkItemKind::Delivery | WorkItemKind::Planning)
+            && ctx.patched(super::REWORK_BUDGET_V2_PATCH);
         ctx.state_mut(|s| {
             s.last_review_conclusion = Some(CheckRunConclusion::Failure);
             s.last_fault_code = Some(fault_code);
@@ -3073,7 +3100,12 @@ async fn finish_automated_review_run_inner(
                     s.stall_deadline_ms = None;
                 }
                 WorkItemKind::Delivery | WorkItemKind::Planning => {
-                    if s.rework_attempts_in_epoch >= MAX_REWORK_ATTEMPTS_PER_EPOCH {
+                    let max_attempts = if rework_budget_v2 {
+                        s.effective_defect_rework_cap(true, true)
+                    } else {
+                        MAX_REWORK_ATTEMPTS_PER_EPOCH
+                    };
+                    if s.rework_attempts_in_epoch >= max_attempts {
                         s.halted = true;
                         s.phase_label = "halted".into();
                         s.last_fault_code = Some(FaultCode::ReworkCapReached);
@@ -3087,7 +3119,7 @@ async fn finish_automated_review_run_inner(
                                 pr_number: Some(context.pr_number),
                                 triggering_fault: fault_code,
                                 attempts: s.rework_attempts_in_epoch,
-                                max_attempts: MAX_REWORK_ATTEMPTS_PER_EPOCH,
+                                max_attempts,
                             },
                         );
                     } else {
@@ -3233,6 +3265,11 @@ pub(crate) async fn run_skip_review_task(
         skip.pr_number,
         &skip.head_sha,
     );
+    let rework_budget_v2 = handoff
+        && !p4i_external_ci_gate
+        && skip_out.merge_conflict
+        && !is_companion
+        && ctx.patched(super::REWORK_BUDGET_V2_PATCH);
     ctx.state_mut(|s| {
         s.reviewed_keys.insert(idem_key);
         s.last_review_conclusion = Some(CheckRunConclusion::Neutral);
@@ -3260,7 +3297,11 @@ pub(crate) async fn run_skip_review_task(
                 let target_issue = skip
                     .issue_number
                     .or_else(|| s.resolve_issue_number(None));
-                s.try_wake_conflict_rework(skip.pr_number, target_issue);
+                s.try_wake_conflict_rework_with_budget(
+                    skip.pr_number,
+                    target_issue,
+                    rework_budget_v2,
+                );
                 s.phase_label = "merge_conflict".into();
                 s.stall_deadline_ms = None;
             } else {
@@ -3417,6 +3458,8 @@ pub(crate) async fn run_external_ci_gate_task(
                     )
                     .await?;
 
+                    let rework_budget_v2 = handoff_out.merge_conflict
+                        && ctx.patched(super::REWORK_BUDGET_V2_PATCH);
                     ctx.state_mut(|s| {
                         s.pending_external_ci_gate = None;
                         if s.paused {
@@ -3425,7 +3468,11 @@ pub(crate) async fn run_external_ci_gate_task(
                         } else if handoff_out.merge_conflict {
                             let target_issue =
                                 gate.issue_number.or_else(|| s.resolve_issue_number(None));
-                            s.try_wake_conflict_rework(gate.pr_number, target_issue);
+                            s.try_wake_conflict_rework_with_budget(
+                                gate.pr_number,
+                                target_issue,
+                                rework_budget_v2,
+                            );
                             s.phase_label = "merge_conflict".into();
                             s.stall_deadline_ms = None;
                         } else {
@@ -3507,13 +3554,14 @@ pub(crate) async fn run_external_ci_gate_task(
         }
         tsf_policy::external_ci::ExternalCiEvaluation::Failed { failed_checks, .. } => {
             let escalation_enabled = ctx.patched(super::FIX_REWORK_ESCALATION_CONVERGENCE_PATCH);
+            let rework_budget_v2 = ctx.patched(super::REWORK_BUDGET_V2_PATCH);
             ctx.state_mut(|s| {
                 s.pending_external_ci_gate = None;
                 s.phase_label = "external_ci_failed".into();
                 s.last_fault_code = Some(FaultCode::CheckFailed);
                 s.stall_deadline_ms = None;
                 if input.enable_rework_execution && !s.paused {
-                    s.try_wake_automated_rework_with_escalation(
+                    s.try_wake_automated_rework_v2(
                         FaultCode::CheckFailed,
                         ReworkTriggerSpec::ExternalCiFailed {
                             head_sha: gate.head_sha.clone(),
@@ -3521,6 +3569,7 @@ pub(crate) async fn run_external_ci_gate_task(
                         },
                         false,
                         escalation_enabled,
+                        rework_budget_v2,
                     );
                 } else {
                     s.halted = true;

@@ -40,7 +40,10 @@ use crate::activities::{
     ReconcileOrphanResourcesInput, ReplayMissedWebhooksInput, ResolveExecutionPlanInput,
     ResolveExecutionPlanOutput, RunHotBackupsInput, RunnerActivities,
 };
-use crate::coordinator::{ActiveLease, CapacityCoordinatorWorkflow, ReleaseAgentLeaseRequest};
+use crate::coordinator::{
+    ActiveLease, COORDINATOR_STAGE_PRIORITY_PATCH, CapacityCoordinatorWorkflow,
+    ReleaseAgentLeaseRequest, StagedLeaseRequest,
+};
 use crate::{
     ORCHESTRATOR_TASK_QUEUE, RUNNER_LINUX_TASK_QUEUE, RUNNER_MACOS_TASK_QUEUE, WorkflowTimingConfig,
 };
@@ -369,13 +372,22 @@ async fn acquire_coordinator_lease(
     ctx: &mut WorkflowContext<RunWorkflow>,
     coord_id: &str,
     lease_req: LeaseRequest,
+    stage: Option<&str>,
 ) -> LeaseAcquireOutcome {
     let run_id = lease_req.run_id;
+    let effective_stage = if stage.is_some() && ctx.patched(COORDINATOR_STAGE_PRIORITY_PATCH) {
+        stage.map(str::to_string)
+    } else {
+        None
+    };
     let signal_res = ctx
         .external_workflow(coord_id.to_string(), None)
         .signal(
             CapacityCoordinatorWorkflow::request_lease,
-            lease_req,
+            StagedLeaseRequest {
+                lease: lease_req,
+                stage: effective_stage,
+            },
             SignalWorkflowOptions::default(),
         )
         .await;
@@ -868,7 +880,9 @@ impl RunWorkflow {
                                 capacity_group,
                                 memory_mib,
                             };
-                            match acquire_coordinator_lease(ctx, coord_id, lease_req).await {
+                            match acquire_coordinator_lease(ctx, coord_id, lease_req, Some("check"))
+                                .await
+                            {
                                 LeaseAcquireOutcome::Acquired => {}
                                 LeaseAcquireOutcome::Cancelled => {
                                     return Ok(cancelled_before_lease_output(input.run_id));
@@ -1135,7 +1149,7 @@ impl RunWorkflow {
                         capacity_group: None,
                         memory_mib: None,
                     };
-                    match acquire_coordinator_lease(ctx, coord_id, lease_req).await {
+                    match acquire_coordinator_lease(ctx, coord_id, lease_req, Some("check")).await {
                         LeaseAcquireOutcome::Acquired => {}
                         LeaseAcquireOutcome::Cancelled => {
                             return Ok(cancelled_before_lease_output(input.run_id));
@@ -1349,7 +1363,14 @@ impl RunWorkflow {
                                 capacity_group,
                                 memory_mib,
                             };
-                            match acquire_coordinator_lease(ctx, coord_id, lease_req).await {
+                            match acquire_coordinator_lease(
+                                ctx,
+                                coord_id,
+                                lease_req,
+                                Some("adversarial_stage1"),
+                            )
+                            .await
+                            {
                                 LeaseAcquireOutcome::Acquired => {}
                                 LeaseAcquireOutcome::Cancelled => {
                                     return Ok(cancelled_before_lease_output(input.run_id));
@@ -1559,7 +1580,14 @@ impl RunWorkflow {
                         capacity_group: None,
                         memory_mib: None,
                     };
-                    match acquire_coordinator_lease(ctx, coord_id, lease_req).await {
+                    match acquire_coordinator_lease(
+                        ctx,
+                        coord_id,
+                        lease_req,
+                        Some("adversarial_stage1"),
+                    )
+                    .await
+                    {
                         LeaseAcquireOutcome::Acquired => {}
                         LeaseAcquireOutcome::Cancelled => {
                             return Ok(cancelled_before_lease_output(input.run_id));
@@ -1832,7 +1860,14 @@ impl RunWorkflow {
                                 capacity_group: capacity_group.clone(),
                                 memory_mib,
                             };
-                            match acquire_coordinator_lease(ctx, coord_id, lease_req).await {
+                            match acquire_coordinator_lease(
+                                ctx,
+                                coord_id,
+                                lease_req,
+                                Some(req.role.as_str()),
+                            )
+                            .await
+                            {
                                 LeaseAcquireOutcome::Acquired => {}
                                 LeaseAcquireOutcome::Cancelled => {
                                     return Ok(cancelled_before_lease_output(input.run_id));
@@ -1962,7 +1997,14 @@ impl RunWorkflow {
                                 capacity_group,
                                 memory_mib,
                             };
-                            match acquire_coordinator_lease(ctx, coord_id, rebind_req).await {
+                            match acquire_coordinator_lease(
+                                ctx,
+                                coord_id,
+                                rebind_req,
+                                Some(req.role.as_str()),
+                            )
+                            .await
+                            {
                                 LeaseAcquireOutcome::Acquired => {
                                     granted_cli_slot =
                                         ctx.state(|s| s.granted_cli_slot).unwrap_or(target_slot);
@@ -2314,7 +2356,14 @@ impl RunWorkflow {
                         capacity_group: None,
                         memory_mib: None,
                     };
-                    match acquire_coordinator_lease(ctx, coord_id, lease_req).await {
+                    match acquire_coordinator_lease(
+                        ctx,
+                        coord_id,
+                        lease_req,
+                        Some(req.role.as_str()),
+                    )
+                    .await
+                    {
                         LeaseAcquireOutcome::Acquired => {}
                         LeaseAcquireOutcome::Cancelled => {
                             return Ok(cancelled_before_lease_output(input.run_id));
@@ -2436,7 +2485,14 @@ impl RunWorkflow {
                         capacity_group: None,
                         memory_mib: None,
                     };
-                    match acquire_coordinator_lease(ctx, coord_id, rebind_req).await {
+                    match acquire_coordinator_lease(
+                        ctx,
+                        coord_id,
+                        rebind_req,
+                        Some(req.role.as_str()),
+                    )
+                    .await
+                    {
                         LeaseAcquireOutcome::Acquired => {
                             granted_cli_slot =
                                 ctx.state(|s| s.granted_cli_slot).unwrap_or(target_slot);
@@ -2731,7 +2787,14 @@ impl RunWorkflow {
                         capacity_group: None,
                         memory_mib: None,
                     };
-                    match acquire_coordinator_lease(ctx, coord_id, lease_req).await {
+                    match acquire_coordinator_lease(
+                        ctx,
+                        coord_id,
+                        lease_req,
+                        Some("maintenance"),
+                    )
+                    .await
+                    {
                         LeaseAcquireOutcome::Acquired => {}
                         LeaseAcquireOutcome::Cancelled => {
                             return Ok(cancelled_before_lease_output(input.run_id));

@@ -496,6 +496,7 @@ mod main_v1_workitem_fixture {
                 simplify_passes_this_epoch: 0,
                 completed_simplify_runs: 0,
                 arbiter_reworks_in_epoch: 0,
+                polish_rework_attempts_in_epoch: 0,
             })
         }
 
@@ -1065,6 +1066,7 @@ mod compat_20406fa_feature_fixture {
             simplify_passes_this_epoch: 0,
             completed_simplify_runs: 0,
             arbiter_reworks_in_epoch: 0,
+            polish_rework_attempts_in_epoch: 0,
         }
     }
 
@@ -1978,6 +1980,7 @@ mod compat_d3fef61_feature_fixture {
             simplify_passes_this_epoch: 0,
             completed_simplify_runs: 0,
             arbiter_reworks_in_epoch: 0,
+            polish_rework_attempts_in_epoch: 0,
         }
     }
 

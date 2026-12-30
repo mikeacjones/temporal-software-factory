@@ -107,6 +107,12 @@ pub(crate) async fn run_autonomous_merge_task(
                 })
     ) && ctx.patched("fix-superseded-head-sha-record-last-auto-checked-v1");
 
+    let conflict_rework_budget_v2 = matches!(
+        out.disposition,
+        AutonomousMergeDisposition::MergeConflict { .. }
+    ) && input.enable_rework_execution
+        && ctx.patched(super::REWORK_BUDGET_V2_PATCH);
+
     ctx.state_mut(|s| match out.disposition {
         AutonomousMergeDisposition::Merged {
             merge_commit_sha, ..
@@ -134,7 +140,11 @@ pub(crate) async fn run_autonomous_merge_task(
                 let target_issue = pending
                     .issue_number
                     .or_else(|| s.resolve_issue_number(None));
-                s.try_wake_conflict_rework(pending.pr_number, target_issue);
+                s.try_wake_conflict_rework_with_budget(
+                    pending.pr_number,
+                    target_issue,
+                    conflict_rework_budget_v2,
+                );
             } else {
                 s.phase_label = "merge_conflict".into();
             }

@@ -1335,12 +1335,49 @@ impl AutonomousMergeExecutor for LiveAutonomousMergeExecutor {
                 }
 
                 SquashMergePullRequestOutcome::NotMergeable { status, message } => {
+                    let lower_msg = message.to_ascii_lowercase();
+
+                    // Fix C: GitHub returns HTTP 405 with "<Method> merges are not allowed on
+                    // this repository." when the repository's merge-method policy disallows the
+                    // configured merge method (`allow_rebase_merge`, `allow_squash_merge`, or
+                    // `allow_merge_commit`). This is a repository configuration error, NOT a git
+                    // merge conflict — never misclassify it as `MergeConflict` or wake a useless
+                    // code-rework container.
+                    if is_repo_merge_method_policy_refusal(status, &lower_msg) {
+                        let required_setting =
+                            required_repo_merge_method_setting(&lower_msg, api_merge_method);
+                        tracing::error!(
+                            owner = %input.owner,
+                            repo = %input.repo,
+                            pr_number = input.pr_number,
+                            merge_method = api_merge_method.as_str(),
+                            required_setting,
+                            http_status = status,
+                            message = %message,
+                            "autonomous merge refused by repository merge-method policy (not a merge conflict)"
+                        );
+                        return Err(ActivityError::Application(Box::new(
+                            ApplicationFailure::non_retryable(format!(
+                                "Repository '{}/{}' disallows `{}` merges (HTTP {status}: {message}). \
+                                 This is a GitHub repository configuration error, not a merge conflict: \
+                                 enable `{required_setting}` on '{}/{}' (Settings -> Pull Requests, or \
+                                 `gh api -X PATCH repos/{}/{} -f {required_setting}=true`) or align `[git].merge_method` in `.tsf.toml`.",
+                                input.owner,
+                                input.repo,
+                                api_merge_method.as_str(),
+                                input.owner,
+                                input.repo,
+                                input.owner,
+                                input.repo,
+                            )),
+                        )));
+                    }
+
                     // Fix #50 / #50b: When `merge_method = "rebase"` hits a non-fast-forward
                     // refusal (HTTP 422 directly or mapped to HTTP 405 through `GitHubGitHost`)
                     // because a sibling PR advanced `base_branch` while this PR was verifying,
                     // attempt a zero-token, zero-worktree host clean rebase with in-memory SSH
                     // signing and strict CAS `--force-with-lease` before falling back to LLM Rework.
-                    let lower_msg = message.to_ascii_lowercase();
                     let is_stale_base_nff = lower_msg.contains("not a fast forward")
                         || lower_msg.contains("not fast forward")
                         || lower_msg.contains("behind the base branch")
@@ -1564,5 +1601,97 @@ impl AutonomousMergeExecutor for LiveAutonomousMergeExecutor {
                 }
             }
         })
+    }
+}
+
+/// Returns `true` when an HTTP 405 merge refusal indicates a repository merge-method policy
+/// restriction (rebase, squash, or merge commits disallowed) rather than a PR merge conflict.
+fn is_repo_merge_method_policy_refusal(status: u16, lower_msg: &str) -> bool {
+    status == 405 && lower_msg.contains("not allowed on this repository")
+}
+
+/// Map a lowercased GitHub HTTP 405 merge-method policy refusal message (or fallback
+/// [`MergeMethod`]) to the exact GitHub repository setting required to allow it.
+fn required_repo_merge_method_setting(
+    lower_msg: &str,
+    api_merge_method: MergeMethod,
+) -> &'static str {
+    if lower_msg.contains("rebase") {
+        "allow_rebase_merge"
+    } else if lower_msg.contains("squash") {
+        "allow_squash_merge"
+    } else if lower_msg.contains("merge commit") {
+        "allow_merge_commit"
+    } else {
+        match api_merge_method {
+            MergeMethod::Rebase => "allow_rebase_merge",
+            MergeMethod::Squash => "allow_squash_merge",
+            MergeMethod::Merge => "allow_merge_commit",
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repo_merge_method_policy_refusal_matches_405_policy_messages_only() {
+        assert!(is_repo_merge_method_policy_refusal(
+            405,
+            "rebase merges are not allowed on this repository."
+        ));
+        assert!(is_repo_merge_method_policy_refusal(
+            405,
+            "squash merges are not allowed on this repository."
+        ));
+        assert!(is_repo_merge_method_policy_refusal(
+            405,
+            "merge commits are not allowed on this repository."
+        ));
+        assert!(!is_repo_merge_method_policy_refusal(
+            405,
+            "pull request is not mergeable"
+        ));
+        assert!(!is_repo_merge_method_policy_refusal(
+            409,
+            "rebase merges are not allowed on this repository."
+        ));
+        assert!(!is_repo_merge_method_policy_refusal(
+            422,
+            "update is not a fast forward"
+        ));
+    }
+
+    #[test]
+    fn required_repo_merge_method_setting_maps_each_method() {
+        assert_eq!(
+            required_repo_merge_method_setting(
+                "rebase merges are not allowed on this repository.",
+                MergeMethod::Squash
+            ),
+            "allow_rebase_merge"
+        );
+        assert_eq!(
+            required_repo_merge_method_setting(
+                "squash merges are not allowed on this repository.",
+                MergeMethod::Rebase
+            ),
+            "allow_squash_merge"
+        );
+        assert_eq!(
+            required_repo_merge_method_setting(
+                "merge commits are not allowed on this repository.",
+                MergeMethod::Rebase
+            ),
+            "allow_merge_commit"
+        );
+        assert_eq!(
+            required_repo_merge_method_setting(
+                "merges are not allowed on this repository.",
+                MergeMethod::Rebase
+            ),
+            "allow_rebase_merge"
+        );
     }
 }

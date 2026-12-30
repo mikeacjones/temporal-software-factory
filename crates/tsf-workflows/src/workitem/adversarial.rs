@@ -166,8 +166,11 @@ async fn execute_child_adversarial_run(
                     ctx.patched(super::P4H_PROVIDER_QUALIFIED_CANCEL_PATCH);
                 let companion_queues = ctx.state(|s| s.mailbox_needs_companion_downstream_queues())
                     && ctx.patched(super::P4H_COMPANION_DOWNSTREAM_QUEUES_PATCH);
+                let rework_budget_v2 = ctx
+                    .state(|s| s.mailbox_has_conflict_rework_signal(input.enable_rework_execution))
+                    && ctx.patched(super::REWORK_BUDGET_V2_PATCH);
                 let should_cancel = ctx.state_mut(|s| {
-                    s.process_mailbox_with_rework_opts(
+                    s.process_mailbox_with_rework_opts_v3(
                         checks_enabled,
                         input.enable_implement_execution,
                         input.enable_rework_execution,
@@ -179,6 +182,8 @@ async fn execute_child_adversarial_run(
                         },
                         provider_qualified_cancel,
                         companion_queues,
+                        false,
+                        rework_budget_v2,
                     )
                 });
                 if should_cancel {
@@ -920,6 +925,7 @@ pub(crate) async fn run_adversarial_stage1_task(
         .await?;
 
         let escalation_enabled = ctx.patched(super::FIX_REWORK_ESCALATION_CONVERGENCE_PATCH);
+        let rework_budget_v2 = ctx.patched(super::REWORK_BUDGET_V2_PATCH);
         ctx.state_mut(|s| {
             s.consecutive_runner_faults = 0;
             s.last_adversarial_conclusion = Some(CheckRunConclusion::Failure);
@@ -934,7 +940,7 @@ pub(crate) async fn run_adversarial_stage1_task(
                 WorkItemKind::Delivery | WorkItemKind::Planning => {
                     s.phase_label = "adversarial_failed".into();
                     if input.enable_rework_execution {
-                        s.try_wake_automated_rework_with_escalation(
+                        s.try_wake_automated_rework_v2(
                             FaultCode::AdversarialFailed,
                             ReworkTriggerSpec::AdversarialFailed {
                                 stage: "stage1_zero_token".into(),
@@ -945,6 +951,7 @@ pub(crate) async fn run_adversarial_stage1_task(
                             },
                             false,
                             escalation_enabled,
+                            rework_budget_v2,
                         );
                     }
                 }
@@ -1599,6 +1606,7 @@ pub(crate) async fn finish_adversarial_stage2_run(
 
                 let escalation_enabled =
                     ctx.patched(super::FIX_REWORK_ESCALATION_CONVERGENCE_PATCH);
+                let rework_budget_v2 = ctx.patched(super::REWORK_BUDGET_V2_PATCH);
                 ctx.state_mut(|s| {
                     s.consecutive_runner_faults = 0;
                     s.last_adversarial_conclusion = Some(CheckRunConclusion::Failure);
@@ -1612,7 +1620,7 @@ pub(crate) async fn finish_adversarial_stage2_run(
                         WorkItemKind::Delivery | WorkItemKind::Planning => {
                             s.phase_label = "adversarial_failed".into();
                             if input.enable_rework_execution {
-                                s.try_wake_automated_rework_with_escalation(
+                                s.try_wake_automated_rework_v2(
                                     FaultCode::AdversarialFailed,
                                     ReworkTriggerSpec::AdversarialFailed {
                                         stage: "stage2_cross_family_probe".into(),
@@ -1623,6 +1631,7 @@ pub(crate) async fn finish_adversarial_stage2_run(
                                     },
                                     false,
                                     escalation_enabled,
+                                    rework_budget_v2,
                                 );
                             }
                         }
@@ -1811,6 +1820,8 @@ pub(crate) async fn finish_adversarial_stage2_run(
 
         let p4h_companion_downstream_queues =
             ctx.patched(super::P4H_COMPANION_DOWNSTREAM_QUEUES_PATCH);
+        let rework_budget_v2 = matches!(input.kind, WorkItemKind::Delivery | WorkItemKind::Planning)
+            && ctx.patched(super::REWORK_BUDGET_V2_PATCH);
         ctx.state_mut(|s| {
             s.last_adversarial_conclusion = Some(CheckRunConclusion::Failure);
             s.last_fault_code = Some(fault_code);
@@ -1824,7 +1835,12 @@ pub(crate) async fn finish_adversarial_stage2_run(
                     s.stall_deadline_ms = None;
                 }
                 WorkItemKind::Delivery | WorkItemKind::Planning => {
-                    if s.rework_attempts_in_epoch >= MAX_REWORK_ATTEMPTS_PER_EPOCH {
+                    let max_attempts = if rework_budget_v2 {
+                        s.effective_defect_rework_cap(true, true)
+                    } else {
+                        MAX_REWORK_ATTEMPTS_PER_EPOCH
+                    };
+                    if s.rework_attempts_in_epoch >= max_attempts {
                         s.halted = true;
                         s.phase_label = "halted".into();
                         s.last_fault_code = Some(FaultCode::ReworkCapReached);
@@ -1838,7 +1854,7 @@ pub(crate) async fn finish_adversarial_stage2_run(
                                 pr_number: Some(stage2_ctx.pr_number),
                                 triggering_fault: fault_code,
                                 attempts: s.rework_attempts_in_epoch,
-                                max_attempts: MAX_REWORK_ATTEMPTS_PER_EPOCH,
+                                max_attempts,
                             },
                         );
                     } else {
