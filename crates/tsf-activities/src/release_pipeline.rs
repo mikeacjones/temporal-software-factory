@@ -108,6 +108,27 @@ impl ScratchCheckoutReleaseRunner {
     }
 }
 
+const RELEASE_CACHES_ENV_KEY: &str = "TSF_INTERNAL_RELEASE_CACHES";
+
+fn parse_release_cache_names(raw: &str) -> Vec<tsf_policy::config::RunnerCache> {
+    use tsf_policy::config::RunnerCache;
+    raw.split(',')
+        .filter_map(|part| match part.trim().to_ascii_lowercase().as_str() {
+            "cargo" => Some(RunnerCache::Cargo),
+            "sccache" => Some(RunnerCache::Sccache),
+            "zig" => Some(RunnerCache::Zig),
+            "blood" => Some(RunnerCache::Blood),
+            "gomod" => Some(RunnerCache::Gomod),
+            "pnpm" => Some(RunnerCache::Pnpm),
+            "npm" => Some(RunnerCache::Npm),
+            "uv" => Some(RunnerCache::Uv),
+            "bundler" => Some(RunnerCache::Bundler),
+            "swiftpm" => Some(RunnerCache::Swiftpm),
+            _ => None,
+        })
+        .collect()
+}
+
 impl ReleaseStepRunner for ScratchCheckoutReleaseRunner {
     fn run_release_command<'a>(
         &'a self,
@@ -121,37 +142,16 @@ impl ReleaseStepRunner for ScratchCheckoutReleaseRunner {
         Box::pin(async move {
             let tmp = ScratchDirGuard::create()?;
             let work = tmp.path().join("repo");
-            let clone_out = Command::new("git")
-                .args(["clone", "--quiet", "--no-checkout"])
-                .arg(mirror_path)
-                .arg(&work)
-                .env("GIT_TERMINAL_PROMPT", "0")
-                .output()
-                .map_err(|e| format!("git clone release scratch failed: {e}"))?;
-            if !clone_out.status.success() {
-                return Err(format!(
-                    "git clone release scratch failed: {}",
-                    String::from_utf8_lossy(&clone_out.stderr).trim()
-                ));
-            }
-            let co_out = Command::new("git")
-                .arg("-C")
-                .arg(&work)
-                .args(["checkout", "--quiet", "--detach", target_sha])
-                .env("GIT_TERMINAL_PROMPT", "0")
-                .output()
-                .map_err(|e| format!("git checkout {target_sha} failed: {e}"))?;
-            if !co_out.status.success() {
-                return Err(format!(
-                    "git checkout {target_sha} failed: {}",
-                    String::from_utf8_lossy(&co_out.stderr).trim()
-                ));
-            }
+            let mirrors_dir = mirror_path.parent().unwrap_or(mirror_path);
+            BareMirrorStore::new(mirrors_dir.to_path_buf())
+                .materialize_checkout_with_submodules(mirror_path, target_sha, &work)
+                .map_err(|e| format!("materialize release checkout {target_sha} failed: {e}"))?;
 
             let out = if let Some(ref image) = self.docker_image {
                 let mut cmd = Command::new("docker");
                 cmd.args(["run", "--rm", "-w", "/workspace/repo", "-v"]);
                 cmd.arg(format!("{}:/workspace/repo", work.display()));
+                let mut mounted_vols = std::collections::BTreeSet::new();
                 for (k, v) in env_vars {
                     if k == tsf_adapters::runner::HOST_TOOLCHAINS_MOUNT_ENV_KEY {
                         let trimmed = v.trim();
@@ -160,6 +160,18 @@ impl ReleaseStepRunner for ScratchCheckoutReleaseRunner {
                                 "{trimmed}:{}:ro",
                                 tsf_policy::toolchain::GUEST_TOOLCHAINS_MOUNT_PATH
                             ));
+                        }
+                        continue;
+                    }
+                    if k == RELEASE_CACHES_ENV_KEY {
+                        for cache in parse_release_cache_names(v) {
+                            for &(vol_name, guest_path) in
+                                tsf_adapters::runner::linux_cache_volume_mounts(cache)
+                            {
+                                if mounted_vols.insert(vol_name) {
+                                    cmd.arg("-v").arg(format!("{vol_name}:{guest_path}"));
+                                }
+                            }
                         }
                         continue;
                     }
@@ -173,7 +185,9 @@ impl ReleaseStepRunner for ScratchCheckoutReleaseRunner {
                 let mut cmd = Command::new("bash");
                 cmd.args(["-lc", command]).current_dir(&work);
                 for (k, v) in env_vars {
-                    if k == tsf_adapters::runner::HOST_TOOLCHAINS_MOUNT_ENV_KEY {
+                    if k == tsf_adapters::runner::HOST_TOOLCHAINS_MOUNT_ENV_KEY
+                        || k == RELEASE_CACHES_ENV_KEY
+                    {
                         continue;
                     }
                     cmd.env(k, v);
@@ -766,6 +780,15 @@ impl LiveLibraryReleaseExecutor {
         base_env.insert("TSF_RELEASE_REPO".into(), repo_slug.clone());
         base_env.insert("TSF_RELEASE_LIVE".into(), "0".into());
         if repo_cfg.runner.pool != tsf_policy::config::RunnerPool::MacosXcode {
+            if !repo_cfg.runner.caches.is_empty() {
+                let cache_csv: Vec<&str> = repo_cfg
+                    .runner
+                    .caches
+                    .iter()
+                    .map(|c| c.as_str())
+                    .collect();
+                base_env.insert(RELEASE_CACHES_ENV_KEY.into(), cache_csv.join(","));
+            }
             for (k, v) in crate::runner_common::prepare_branch_toolchain_env(
                 &self.cfg.state_dir,
                 &mirror_path,

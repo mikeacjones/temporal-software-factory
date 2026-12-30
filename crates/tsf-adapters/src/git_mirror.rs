@@ -841,6 +841,39 @@ impl BareMirrorStore {
         })
     }
 
+    /// Materialize a clean, self-contained git checkout at `commit_sha` directly into `dest_dir`,
+    /// recursively populating all `.gitmodules` submodules from cached host bare mirrors
+    /// (`mirrors/_submodules/<sha256>.git`) with zero host `git worktree` state (Fix #80).
+    pub fn materialize_checkout_with_submodules(
+        &self,
+        mirror_path: &Path,
+        commit_sha: &str,
+        dest_dir: &Path,
+    ) -> Result<Vec<PopulatedSubmodule>, GitMirrorError> {
+        if !mirror_path.exists() {
+            return Err(GitMirrorError::MirrorNotFound(mirror_path.to_path_buf()));
+        }
+        let resolved_sha = resolve_commit_in_git_dir(mirror_path, commit_sha)?;
+        let parent_remote_url = read_origin_url(mirror_path)?;
+        fs::create_dir_all(dest_dir)?;
+        materialize_clean_checkout(mirror_path, dest_dir, &resolved_sha, &[], &[])?;
+
+        let mut populated = Vec::new();
+        let mut active_stack = BTreeSet::new();
+        self.populate_submodules_recursive(
+            &SubmoduleNode {
+                mirror: mirror_path,
+                remote_url: &parent_remote_url,
+                commit_sha: &resolved_sha,
+                prefix: "",
+            },
+            dest_dir,
+            &mut active_stack,
+            &mut populated,
+        )?;
+        Ok(populated)
+    }
+
     fn sync_submodules_recursive(
         &self,
         parent: &SubmoduleNode<'_>,
