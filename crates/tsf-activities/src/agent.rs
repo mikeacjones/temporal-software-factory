@@ -3092,6 +3092,11 @@ impl RunnerAgentRunExecutor {
                     None,
                     Some(RunnerFailureKind::RunnerOom),
                 )
+            } else if accepted_proposal.is_some() {
+                // Fix #81a: Once the agent has submitted a host-validated proposal via
+                // `submit_proposal` (or validated fallback), a post-submission CLI shutdown
+                // timeout or non-zero exit must never discard the accepted proposal.
+                (true, None, None, None, None, None)
             } else if let HarnessOutcome::Failure(f) = &harness_result.outcome {
                 let detail = if cli_out.stderr.trim().is_empty() {
                     f.message.clone()
@@ -3106,8 +3111,6 @@ impl RunnerAgentRunExecutor {
                     f.resets_at_ms,
                     None,
                 )
-            } else if accepted_proposal.is_some() {
-                (true, None, None, None, None, None)
             } else if fallback_fault_code == Some(FaultCode::ForbiddenPath) {
                 (
                     false,

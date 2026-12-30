@@ -509,6 +509,67 @@ pub(crate) async fn run_rework_task(
                             return Ok(());
                         }
                     }
+                } else if prior_structural_pivots >= 2 && drift_warning {
+                    // Fix #81b: If DesignStepBack failed/timed out without returning a valid
+                    // verdict while `>= 2` prior structural pivots already failed under active
+                    // structural drift, enforce the consecutive-pivot cap deterministically
+                    // instead of silently launching another 55m rework loop.
+                    let body_sha = context
+                        .issue_body_sha256
+                        .clone()
+                        .unwrap_or_else(|| compute_issue_body_sha256(&context.pr_title));
+                    let prompt_rev = ctx.state_mut(|s| {
+                        s.prompt_rev = s.prompt_rev.saturating_add(1);
+                        s.awaiting_clarification = true;
+                        s.halted = true;
+                        s.phase_label = "design_step_back_reslice".into();
+                        s.prompt_rev
+                    });
+                    let question_md = format!(
+                        "> **Guardrail (Fix #79 / #81b)**: `DesignStepBack` exited without a verdict (`{}`) after `{prior_structural_pivots}` prior `structural_pivot` attempts already failed to halt structural drift on PR #{}.\n\n\
+                         Halting incremental rework to prevent further bloat/epicycles. Please re-slice this ticket into smaller vertical slices or reply with `/tsf rework <explicit architectural direction>`.",
+                        step_out
+                            .error_detail
+                            .as_deref()
+                            .unwrap_or("no proposal submitted"),
+                        context.pr_number,
+                    );
+                    publish_implement_effects(
+                        ctx,
+                        PublishImplementEffectsInput {
+                            run_id: step_out.run_id,
+                            workitem_id: input.workitem_id.clone(),
+                            project_id: input.project_id.clone(),
+                            owner: input.owner.clone(),
+                            repo: input.repo.clone(),
+                            issue_number: effective_issue_number,
+                            epoch_id,
+                            pool: input.default_pool,
+                            task_role: Some(AgentTaskRole::DesignStepBack),
+                            harness: step_out.harness,
+                            model: step_out.model,
+                            duration_ms: step_out.duration_ms,
+                            started_at_ms: step_out.started_at_ms,
+                            finished_at_ms: step_out.finished_at_ms,
+                            usage: step_out.usage,
+                            effect: ImplementEffectKind::NeedsClarification {
+                                prompt_rev,
+                                issue_body_sha256: body_sha,
+                                question_md,
+                                options: vec![
+                                    "(Recommended) Re-decompose this ticket into smaller vertical slices and replace PR #"
+                                        .to_string()
+                                        + &context.pr_number.to_string(),
+                                    "Reply with `/tsf rework <guidance>` to force a structural pivot on the existing PR"
+                                        .to_string(),
+                                ],
+                                operator_login,
+                                pr_number: Some(context.pr_number),
+                            },
+                        },
+                    )
+                    .await?;
+                    return Ok(());
                 }
             }
         }
