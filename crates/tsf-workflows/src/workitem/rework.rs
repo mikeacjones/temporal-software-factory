@@ -509,7 +509,10 @@ pub(crate) async fn run_rework_task(
                             return Ok(());
                         }
                     }
-                } else if prior_structural_pivots >= 2 && drift_warning {
+                } else if prior_structural_pivots >= 2
+                    && drift_warning
+                    && ctx.patched("fix-81b-pivot-cap-on-step-back-fail-v1")
+                {
                     // Fix #81b: If DesignStepBack failed/timed out without returning a valid
                     // verdict while `>= 2` prior structural pivots already failed under active
                     // structural drift, enforce the consecutive-pivot cap deterministically
