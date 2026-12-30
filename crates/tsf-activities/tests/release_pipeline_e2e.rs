@@ -40,6 +40,9 @@ struct MockReleaseGitHubState {
     external_ci_green: bool,
     open_self_heal_issues: usize,
     created_releases: Vec<CreateGitHubReleaseRequest>,
+    release_is_draft: bool,
+    published_release_ids: Vec<u64>,
+    event_order: Vec<String>,
     uploaded_assets: Vec<(String, String, Vec<u8>)>,
     repair_issues: Vec<(String, String, String)>,
 }
@@ -84,10 +87,20 @@ impl LibraryReleaseGitHubSurface for MockReleaseGitHub {
     ) -> Pin<Box<dyn Future<Output = Result<GitHubReleaseInfo, String>> + Send + 'a>> {
         let mut g = self.state.lock().unwrap();
         g.created_releases.push(req.clone());
+        g.release_is_draft = req.draft;
+        g.event_order.push(format!("create:draft={}", req.draft));
+        let html_url = if req.draft {
+            format!("https://github.com/{owner}/{repo}/releases/tag/untagged-draft42")
+        } else {
+            format!(
+                "https://github.com/{owner}/{repo}/releases/tag/{}",
+                req.tag_name
+            )
+        };
         let info = GitHubReleaseInfo {
             id: 42,
             tag_name: req.tag_name.clone(),
-            html_url: format!("https://github.com/{owner}/{repo}/releases/tag/{}", req.tag_name),
+            html_url,
             upload_url: "https://uploads.github.com/repos/x/y/releases/42/assets{?name,label}".into(),
             draft: req.draft,
             prerelease: req.prerelease,
@@ -104,12 +117,52 @@ impl LibraryReleaseGitHubSurface for MockReleaseGitHub {
         content_type: &'a str,
         bytes: Vec<u8>,
     ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
-        self.state.lock().unwrap().uploaded_assets.push((
+        let mut g = self.state.lock().unwrap();
+        // Enforce GitHub Immutable Releases behavior (Fix #82): uploading to a published release fails 422!
+        if !g.release_is_draft {
+            return Box::pin(async {
+                Err("GitHub API error 422: Cannot upload assets to an immutable release".into())
+            });
+        }
+        g.event_order.push(format!("upload:{asset_name}"));
+        g.uploaded_assets.push((
             asset_name.to_string(),
             content_type.to_string(),
             bytes,
         ));
         Box::pin(async { Ok(()) })
+    }
+
+    fn publish_release<'a>(
+        &'a self,
+        owner: &'a str,
+        repo: &'a str,
+        release_id: u64,
+    ) -> Pin<Box<dyn Future<Output = Result<GitHubReleaseInfo, String>> + Send + 'a>> {
+        let mut g = self.state.lock().unwrap();
+        g.release_is_draft = false;
+        g.published_release_ids.push(release_id);
+        g.event_order.push(format!("publish:{release_id}"));
+        let tag_name = g
+            .created_releases
+            .last()
+            .map(|r| r.tag_name.clone())
+            .unwrap_or_default();
+        let prerelease = g
+            .created_releases
+            .last()
+            .is_some_and(|r| r.prerelease);
+        let info = GitHubReleaseInfo {
+            id: release_id,
+            tag_name: tag_name.clone(),
+            html_url: format!("https://github.com/{owner}/{repo}/releases/tag/{tag_name}"),
+            upload_url: format!(
+                "https://uploads.github.com/repos/{owner}/{repo}/releases/{release_id}/assets{{?name,label}}"
+            ),
+            draft: false,
+            prerelease,
+        };
+        Box::pin(async move { Ok(info) })
     }
 
     fn ensure_release_blocker_repair_issue<'a>(
@@ -343,12 +396,27 @@ content_type = "application/gzip"
     assert!(tag_obj.contains("-----BEGIN SSH SIGNATURE-----"));
     assert!(!tag_obj.contains("tsf-factory[bot]"));
 
-    // Verify uploaded binary payload and SHA256SUMS.txt digest match byte-for-byte.
+    // Verify 2-phase Immutable Releases protocol (Fix #82) + uploaded binary payload and SHA256SUMS.txt.
     {
         let g = gh_state.lock().unwrap();
         assert_eq!(g.created_releases.len(), 1);
         assert_eq!(g.created_releases[0].tag_name, "v0.1.0");
+        assert!(
+            g.created_releases[0].draft,
+            "release with prebuilt artifacts must be created as draft first"
+        );
         assert!(g.created_releases[0].body.contains("SHA-256 Checksums"));
+        assert_eq!(g.published_release_ids, vec![42]);
+        assert!(!g.release_is_draft, "release must be published after asset uploads");
+        assert_eq!(
+            g.event_order,
+            vec![
+                "create:draft=true",
+                "upload:libdemo-linux-arm64.tar.gz",
+                "upload:SHA256SUMS.txt",
+                "publish:42",
+            ]
+        );
         assert_eq!(g.uploaded_assets.len(), 2);
         let bin_bytes = &g.uploaded_assets[0].2;
         assert_eq!(bin_bytes, b"binary-payload-0.1.0");
@@ -357,11 +425,15 @@ content_type = "application/gzip"
         assert_eq!(sums, format!("{expected_sha}  libdemo-linux-arm64.tar.gz\n"));
     }
 
-    // Verify durable RunsLedger record exists with `status = "verified"`.
+    // Verify durable RunsLedger record exists with `status = "verified"` and canonical published URL.
     let rows = ledger.lock().unwrap().list_library_releases("demo-sdk", 10).unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].tag_name, "v0.1.0");
     assert_eq!(rows[0].status, "verified");
+    assert_eq!(
+        rows[0].release_url.as_deref(),
+        Some("https://github.com/mikeacjones/demo-sdk/releases/tag/v0.1.0")
+    );
 
     // 5. Major bump requires human approval (`AwaitingHumanApproval`).
     let major_outcome = exec
@@ -498,9 +570,7 @@ cmd = "true"
     let gh_state = Arc::new(Mutex::new(MockReleaseGitHubState {
         external_ci_green: true,
         open_self_heal_issues: 0,
-        created_releases: Vec::new(),
-        uploaded_assets: Vec::new(),
-        repair_issues: Vec::new(),
+        ..Default::default()
     }));
     let exec = LiveLibraryReleaseExecutor::new(LiveLibraryReleaseConfig {
         state_dir: state_dir.clone(),

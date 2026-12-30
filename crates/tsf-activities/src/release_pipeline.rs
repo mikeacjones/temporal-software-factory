@@ -268,6 +268,16 @@ pub trait LibraryReleaseGitHubSurface: Send + Sync {
         bytes: Vec<u8>,
     ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>>;
 
+    /// Transition a draft release to published (`draft: false`) after uploading all assets.
+    /// Required so repositories with GitHub Immutable Releases seal the release atomically
+    /// with all prebuilt archives and `SHA256SUMS.txt` attached (Fix #82).
+    fn publish_release<'a>(
+        &'a self,
+        owner: &'a str,
+        repo: &'a str,
+        release_id: u64,
+    ) -> Pin<Box<dyn Future<Output = Result<GitHubReleaseInfo, String>> + Send + 'a>>;
+
     /// Open (or reuse an existing open) deduplicated `tsf:self-heal` + `tsf:ready` repair
     /// ticket when a pre-tag consumer smoke test or release artifact build fails (Fix #71).
     fn ensure_release_blocker_repair_issue<'a>(
@@ -372,6 +382,19 @@ impl LibraryReleaseGitHubSurface for GitHubAppClient {
             .await
             .map(|_| ())
             .map_err(|e| format!("upload_github_release_asset('{asset_name}') failed: {e}"))
+        })
+    }
+
+    fn publish_release<'a>(
+        &'a self,
+        owner: &'a str,
+        repo: &'a str,
+        release_id: u64,
+    ) -> Pin<Box<dyn Future<Output = Result<GitHubReleaseInfo, String>> + Send + 'a>> {
+        Box::pin(async move {
+            self.publish_github_release(owner, repo, release_id)
+                .await
+                .map_err(|e| format!("publish_github_release({release_id}) failed: {e}"))
         })
     }
 
@@ -1015,7 +1038,11 @@ impl LiveLibraryReleaseExecutor {
             input.proposal.release_notes_md.as_deref().unwrap_or(""),
             &checksum_pairs,
         );
-        let release_info = self
+        // Fix #82: When prebuilt assets exist, always use 2-phase publish (create as `draft: true`,
+        // upload all archives + `SHA256SUMS.txt`, then `PATCH { "draft": false }`) so repositories
+        // with GitHub Immutable Releases seal the release atomically with every asset attached.
+        let create_as_draft = repo_cfg.release.draft || !built_artifacts.is_empty();
+        let mut release_info = self
             .cfg
             .github
             .create_or_get_release(
@@ -1026,7 +1053,7 @@ impl LiveLibraryReleaseExecutor {
                     target_commitish: head_sha.clone(),
                     name: tag_name.clone(),
                     body: notes_md,
-                    draft: repo_cfg.release.draft,
+                    draft: create_as_draft,
                     prerelease: is_prerelease,
                     generate_release_notes: repo_cfg.release.generate_github_notes,
                 },
@@ -1062,6 +1089,13 @@ impl LiveLibraryReleaseExecutor {
                 )
                 .await?;
             uploaded_assets.push("SHA256SUMS.txt".into());
+        }
+        if release_info.draft && !repo_cfg.release.draft {
+            release_info = self
+                .cfg
+                .github
+                .publish_release(&input.owner, &input.repo, release_info.id)
+                .await?;
         }
 
         // 6. Stage 5: Post-tag live consumer smoke verification.

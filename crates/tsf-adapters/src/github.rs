@@ -2575,6 +2575,30 @@ impl GitHubAppClient {
             return Ok(existing.into());
         }
 
+        // Also check recent draft releases (GitHub's `/releases/tags/{tag}` returns 404 for drafts),
+        // keeping 2-phase draft -> asset upload -> publish idempotent across retries (Fix #82).
+        if req.draft {
+            let list_resp = self
+                .http
+                .get(format!(
+                    "{}/repos/{owner}/{repo}/releases?per_page=20",
+                    self.api_base_url
+                ))
+                .bearer_auth(token.as_str())
+                .header("Accept", "application/vnd.github+json")
+                .header("X-GitHub-Api-Version", GITHUB_API_VERSION)
+                .send()
+                .await?;
+            if list_resp.status().is_success()
+                && let Ok(releases) = list_resp.json::<Vec<GitHubReleaseApi>>().await
+                && let Some(existing_draft) = releases
+                    .into_iter()
+                    .find(|r| r.draft && r.tag_name == req.tag_name)
+            {
+                return Ok(existing_draft.into());
+            }
+        }
+
         let payload = serde_json::json!({
             "tag_name": req.tag_name,
             "target_commitish": req.target_commitish,
@@ -2596,6 +2620,36 @@ impl GitHubAppClient {
         let resp = check_github_response(resp, now_secs).await?;
         let created: GitHubReleaseApi = resp.json().await?;
         Ok(created.into())
+    }
+
+    /// Transition a draft GitHub Release to published (`PATCH /repos/{owner}/{repo}/releases/{release_id}`
+    /// with `{"draft": false}`) after all prebuilt assets and checksums have been uploaded.
+    /// Required for repositories with GitHub Immutable Releases enabled (Fix #82).
+    pub async fn publish_github_release(
+        &self,
+        owner: &str,
+        repo: &str,
+        release_id: u64,
+    ) -> Result<GitHubReleaseInfo, GitHubError> {
+        let now_secs = current_unix_secs();
+        let scope = TokenScope::for_repo(repo).with_permission("contents", "write");
+        let token = self.installation_token(owner, &scope, now_secs).await?;
+
+        let resp = self
+            .http
+            .patch(format!(
+                "{}/repos/{owner}/{repo}/releases/{release_id}",
+                self.api_base_url
+            ))
+            .bearer_auth(token.as_str())
+            .header("Accept", "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", GITHUB_API_VERSION)
+            .json(&serde_json::json!({ "draft": false }))
+            .send()
+            .await?;
+        let resp = check_github_response(resp, now_secs).await?;
+        let published: GitHubReleaseApi = resp.json().await?;
+        Ok(published.into())
     }
 
     /// Upload a binary/archive/checksums asset onto an existing GitHub Release (idempotent on
